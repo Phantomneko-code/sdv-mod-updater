@@ -1,0 +1,12 @@
+# Personal files - never upload these (updater_config.json holds your Nexus API key)
+updater_config.json
+updater_state.json
+updater_log.txt
+updater.lock
+
+# Build output
+.build-venv/
+build/
+dist/
+*.spec
+__pycache__/
