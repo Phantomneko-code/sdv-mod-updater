@@ -10,3 +10,14 @@ build/
 dist/
 *.spec
 __pycache__/
+
+# The desktop app's own build output and per-machine settings
+app/dist/
+app/build/
+app/*.spec
+app/updater_config.json
+app/app_settings.json
+app/updater_log.txt
+app/updater_state.json
+app/python/updater_config.json
+app/__pycache__/

@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stardew Valley Mod Updater</title>
+<style>
+  :root {
+    /* red, purple and black */
+    --bg: #0b0810;
+    --panel: #151020;
+    --panel-2: #1d1530;
+    --ink: #f2ecf7;
+    --muted: #a99cc0;
+    --line: #2e2440;
+    --red: #ff3b57;
+    --red-soft: #3a1220;
+    --purple: #a855f7;
+    --purple-soft: #251535;
+    --accent: #ff3b57;
+    --accent-ink: #ffffff;
+    --accent-soft: #2a1024;
+    --warn: #f0a23c;
+    --warn-soft: #3a2712;
+    --bad: #ff6b6b;
+    --bad-soft: #3d1620;
+    --ok: #c084fc;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .5), 0 10px 30px rgba(120, 20, 160, .12);
+    --grad: linear-gradient(135deg, var(--red), var(--purple));
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f1f8;
+      --panel: #ffffff;
+      --panel-2: #f4ecf8;
+      --ink: #1b1024;
+      --muted: #6b5b7d;
+      --line: #e4d7ee;
+      --red: #d61b3c;
+      --red-soft: #fde7ec;
+      --purple: #7c1fd1;
+      --purple-soft: #f1e6fb;
+      --accent: #d61b3c;
+      --accent-ink: #ffffff;
+      --accent-soft: #fde7ec;
+      --warn: #9a5b0a;
+      --warn-soft: #fdf0d8;
+      --bad: #b32236;
+      --bad-soft: #fde7ec;
+      --ok: #7c1fd1;
+      --shadow: 0 1px 2px rgba(40, 10, 60, .06), 0 8px 24px rgba(120, 20, 160, .08);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background:
+      radial-gradient(900px 420px at 12% -10%, color-mix(in srgb, var(--purple) 22%, transparent), transparent 70%),
+      radial-gradient(700px 380px at 100% 0%, color-mix(in srgb, var(--red) 16%, transparent), transparent 70%),
+      var(--bg);
+    background-attachment: fixed;
+    color: var(--ink); font: 15px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 24px 20px 64px; }
+
+  header.top { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
+  header.top h1 {
+    font-size: 23px; line-height: 1.2; margin: 0; letter-spacing: -.01em;
+    background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  header.top .sub { color: var(--muted); font-size: 13px; }
+  header.top .grow { flex: 1; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--purple-soft); color: var(--purple);
+    border: 1px solid color-mix(in srgb, var(--purple) 35%, transparent);
+  }
+  .pill.live { background: var(--red-soft); color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad { background: var(--bad-soft); color: var(--bad); }
+  .pill.quiet { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .pill.live .dot { animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .25 } }
+  @media (prefers-reduced-motion: reduce) { .pill.live .dot { animation: none } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    box-shadow: var(--shadow); padding: 20px; margin-bottom: 16px; position: relative;
+    overflow: hidden;
+  }
+  .card::before {
+    content: ""; position: absolute; inset: 0 0 auto 0; height: 2px;
+    background: var(--grad); opacity: .85;
+  }
+  .card h2 { color: var(--ink); }
+  .card h2::after { content: ""; }
+  .card h2 { font-size: 15px; margin: 0 0 4px; letter-spacing: .01em; }
+  .card p.lede { margin: 0 0 16px; color: var(--muted); font-size: 13px; max-width: 65ch; }
+
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    font: inherit; font-size: 14px; font-weight: 600; border-radius: 9px;
+    padding: 9px 14px; border: 1px solid var(--line); background: var(--panel);
+    color: var(--ink); cursor: pointer; transition: background .15s, border-color .15s, transform .1s;
+  }
+  button:hover { border-color: var(--muted); }
+  button:active { transform: translateY(1px); }
+  button:focus-visible { outline: 2px solid var(--purple); outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary {
+    background: var(--grad); border-color: transparent; color: #fff;
+    box-shadow: 0 4px 16px color-mix(in srgb, var(--purple) 30%, transparent);
+  }
+  button.primary:hover { filter: brightness(1.1); border-color: transparent; }
+  button.ghost { border-color: color-mix(in srgb, var(--purple) 45%, var(--line)); color: var(--ink); }
+  button.ghost:hover { border-color: var(--purple); background: var(--purple-soft); }
+  button.ghost { background: transparent; }
+  button.small { font-size: 13px; padding: 6px 10px; }
+
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+
+  label.field { display: block; margin-bottom: 12px; }
+  label.field span { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+  input[type=text], input[type=password], select {
+    width: 100%; font: inherit; font-size: 14px; padding: 8px 10px;
+    border: 1px solid var(--line); border-radius: 9px; background: var(--panel-2); color: var(--ink);
+  }
+  input::placeholder { color: var(--muted); opacity: .8; }
+  input:focus-visible, select:focus-visible { outline: 2px solid var(--purple); outline-offset: 1px; border-color: var(--purple); }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .hint a { color: var(--purple); }
+  .hint a:hover { color: var(--red); }
+  code { color: var(--purple); }
+
+  /* Log */
+  #log {
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; height: 320px; overflow: auto; white-space: pre-wrap;
+    word-break: break-word; margin: 0;
+  }
+  #log .l-update { color: var(--purple); }
+  #log .l-fail { color: var(--red); }
+  #log .l-warn { color: var(--warn); }
+  #log .l-dim { color: var(--muted); }
+  #log .empty { color: var(--muted); font-family: var(--sans); font-size: 13.5px; }
+
+  .q {
+    border: 1px solid color-mix(in srgb, var(--red) 55%, var(--purple)); border-radius: 12px;
+    padding: 14px 16px; background: var(--accent-soft); margin-bottom: 12px;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--purple) 12%, transparent);
+  }
+  .q h3 { color: var(--red); }
+  .q h3 { margin: 0 0 4px; font-size: 14px; }
+  .q p { margin: 0 0 10px; font-size: 13.5px; }
+  .q .raw { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: pre-wrap; margin: 0 0 10px; }
+  .q .opts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+  .q .opts button { text-align: left; font-weight: 500; }
+
+  .summary { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; font-size: 13.5px; }
+  .summary b { font-size: 18px; display: block; line-height: 1.2; }
+
+  details.adv { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
+  details.adv summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); }
+  details.adv summary:focus-visible { outline: 2px solid var(--purple); outline-offset: 2px; }
+  details.adv .body { padding-top: 12px; }
+
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; word-break: break-all; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 24px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1>Stardew Valley Mod Updater</h1>
+      <div class="sub" id="versionLine">Loading…</div>
+    </div>
+    <div class="grow"></div>
+    <div id="statusPill" class="pill quiet"><span class="dot"></span><span id="statusText">Starting</span></div>
+  </header>
+
+  <!-- Run -->
+  <section class="card" aria-labelledby="runHead">
+    <h2 id="runHead">Update your mods</h2>
+    <p class="lede">Checks every mod with a Nexus or GitHub update key — the same updates SMAPI tells you about. Old versions are backed up first and your <code>config.json</code> is kept.</p>
+
+    <div id="questionSlot" aria-live="polite"></div>
+
+    <div class="actions">
+      <button class="primary" id="btnUpdate">Check &amp; update</button>
+      <button id="btnCheck">Check only</button>
+      <button class="ghost" id="btnStop" hidden>Stop</button>
+    </div>
+    <div class="hint" id="preflight"></div>
+
+    <div id="summarySlot"></div>
+
+    <h2 style="margin-top:24px">Log</h2>
+    <pre id="log" tabindex="0" aria-live="polite" aria-label="Updater log"><span class="empty">Nothing yet. Press “Check &amp; update” to scan your Mods folder.</span></pre>
+
+    <details class="adv">
+      <summary>Advanced</summary>
+      <div class="body">
+        <label class="field">
+          <span>Only these mods (optional)</span>
+          <input type="text" id="onlyInput" placeholder="Nexus ID, GitHub repo or part of a name — comma separated">
+          <div class="hint">Example: <code>1915, Content Patcher</code>. Leave empty for all.</div>
+        </label>
+        <label class="row" style="margin-bottom:12px"><input type="checkbox" id="optComponents"> Also install extra components that come in an update</label>
+        <label class="row"><input type="checkbox" id="optForce"> Update even if the game is running (not recommended)</label>
+      </div>
+    </details>
+  </section>
+
+  <div class="grid2">
+    <!-- Setup -->
+    <section class="card" aria-labelledby="setupHead">
+      <h2 id="setupHead">Setup</h2>
+      <p class="lede">Done once. Settings live in <code>updater_config.json</code> beside the updater.</p>
+
+      <label class="field">
+        <span>Nexus Mods API key</span>
+        <div class="row">
+          <input type="password" id="keyInput" placeholder="Paste your personal API key" autocomplete="off" style="flex:1;min-width:180px">
+          <button class="small" id="btnSaveKey">Save</button>
+        </div>
+        <div class="hint" id="keyHint">Get it from the bottom of <a href="#" id="lnkKeys">nexusmods.com/settings/api-keys</a>.</div>
+      </label>
+
+      <label class="field">
+        <span>Mods folder</span>
+        <div class="row">
+          <input type="text" id="modsInput" placeholder="C:\…\Stardew Valley\Mods" style="flex:1;min-width:180px">
+          <button class="small" id="btnSaveMods">Save</button>
+        </div>
+        <div class="hint">Leave empty and the updater finds your Steam, GOG or Xbox install itself.</div>
+      </label>
+
+      <label class="field">
+        <span>Free Nexus account: how downloads arrive</span>
+        <select id="freeMode">
+          <option value="downloads">I save files to my Downloads folder</option>
+          <option value="nxm">Use the “Mod Manager Download” button</option>
+        </select>
+        <div class="hint" id="nxmHint"></div>
+      </label>
+
+      <div class="row" style="margin-bottom:8px">
+        <button class="small ghost" id="btnNxmOn">Take over Mod Manager Download</button>
+        <button class="small ghost" id="btnNxmOff">Give it back</button>
+      </div>
+      <div class="hint" id="nxmStatus"></div>
+    </section>
+
+    <!-- About / state -->
+    <section class="card" aria-labelledby="aboutHead">
+      <h2 id="aboutHead">This PC</h2>
+      <p class="lede">What the updater will work with.</p>
+      <dl class="kv" id="infoKv"></dl>
+
+      <div class="row" style="margin-top:16px">
+        <button class="small ghost" id="btnOpenFolder">Open Mods folder</button>
+        <button class="small ghost" id="btnOpenLogs">Open log folder</button>
+        <button class="small ghost" id="btnOpenBackups">Open latest backup</button>
+      </div>
+
+      <details class="adv">
+        <summary>Vortex and last log</summary>
+        <div class="body">
+          <label class="field">
+            <span>Mods installed through Vortex</span>
+            <select id="vortexMode">
+              <option value="">Ask me each time</option>
+              <option value="update">Update them here as well</option>
+              <option value="skip">Skip them, update in Vortex</option>
+            </select>
+          </label>
+          <p class="hint" style="margin:0 0 8px">The last run's full log is in <code>updater_log.txt</code>.</p>
+          <pre id="lastLog" class="hint" style="max-height:160px;overflow:auto;white-space:pre-wrap;font-family:var(--mono);font-size:11.5px;margin:0"></pre>
+        </div>
+      </details>
+    </section>
+  </div>
+
+  <footer>Runs locally on 127.0.0.1. Network access only to api.nexusmods.com, api.github.com and the download links they return.</footer>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const state = { snap: null, lastJobId: null, poll: null, autoscroll: true };
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  };
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function toast(msg, bad) {
+  const el = $("#preflight");
+  el.textContent = msg;
+  el.style.color = bad ? "var(--bad)" : "var(--muted)";
+  if (!bad) setTimeout(() => { if (el.textContent === msg) el.textContent = ""; }, 4000);
+}
+
+/* ---------------- rendering ---------------- */
+
+function renderStatus(snap) {
+  const job = snap.job;
+  const pill = $("#statusPill"), text = $("#statusText");
+  pill.className = "pill";
+  if (!job) {
+    pill.classList.add("quiet");
+    text.textContent = snap.has_key ? "Ready" : "Needs API key";
+    if (!snap.has_key) pill.classList.add("warn");
+  } else if (job.status === "running") {
+    pill.classList.add("live");
+    text.textContent = job.mode === "check" ? "Checking…" : "Working…";
+  } else if (job.status === "waiting") {
+    pill.classList.add("warn");
+    text.textContent = "Waiting for you";
+  } else if (job.status === "failed") {
+    pill.classList.add("bad");
+    text.textContent = "Stopped with an error";
+  } else {
+    pill.classList.add("quiet");
+    text.textContent = "Finished";
+  }
+  const busy = job && (job.status === "running" || job.status === "waiting");
+  $("#btnUpdate").disabled = !!busy;
+  $("#btnCheck").disabled = !!busy;
+  $("#btnStop").hidden = !busy;
+  $("#preflight").textContent = snap.has_key ? "" : "Add your Nexus API key on the right, then press Check & update.";
+}
+
+function lineClass(l) {
+  if (/^!|failed|failed:/i.test(l) || /^    ! /.test(l)) return "l-fail";
+  if (/^> |->/.test(l)) return "l-update";
+  if (/^\s*\?|not installed|skipped/i.test(l)) return "l-warn";
+  if (/^\s*\(|waiting for|downloading/.test(l)) return "l-dim";
+  return "";
+}
+
+function renderLog(job, lastLog) {
+  const log = $("#log");
+  const lines = job ? job.lines : (lastLog || []);
+  if (!lines.length) {
+    log.innerHTML = '<span class="empty">Nothing yet. Press “Check &amp; update” to scan your Mods folder.</span>';
+    return;
+  }
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
+  log.innerHTML = lines.map(l => {
+    const c = lineClass(l);
+    return `<span class="${c}">${esc(l) || "&nbsp;"}</span>`;
+  }).join("\n");
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+
+function renderQuestion(job) {
+  const slot = $("#questionSlot");
+  const q = job && job.status === "waiting" ? job.question : null;
+  if (!q) { slot.innerHTML = ""; return; }
+
+  let body = "";
+  if (q.kind === "api_key") {
+    body = `
+      <div class="row">
+        <input type="password" id="qKey" placeholder="Paste key, then press Enter" autocomplete="off" style="flex:1;min-width:200px">
+        <button class="small primary" id="qKeyGo">Continue</button>
+      </div>
+      <div class="hint">Stored in <code>updater_config.json</code>; never written to the log.</div>`;
+  } else if (q.kind === "vortex") {
+    body = `<div class="row">
+      <button class="primary small" data-answer="u">Update them here too</button>
+      <button class="small" data-answer="s">Skip — I'll update in Vortex</button>
+    </div>`;
+  } else if (q.kind === "file_choice") {
+    body = `<div class="opts">${(q.options || []).map(o => {
+      const n = o.match(/^(\d+)\./)[1];
+      return `<button data-answer="${esc(n)}">${esc(o)}</button>`;
+    }).join("")}<button data-answer="0">Skip this mod</button></div>`;
+  } else if (q.kind === "mods_dir") {
+    body = `<div class="row">
+      <input type="text" id="qDir" placeholder="C:\\…\\Stardew Valley\\Mods" style="flex:1;min-width:220px">
+      <button class="small primary" id="qDirGo">Use this folder</button>
+    </div>`;
+  } else {
+    body = `<div class="row"><button class="small primary" data-answer="">Continue</button></div>`;
+  }
+
+  slot.innerHTML = `
+    <div class="q">
+      <h3>${q.kind === "api_key" ? "Nexus API key needed" : "The updater needs an answer"}</h3>
+      <p>${esc(q.prompt || "")}</p>
+      ${q.raw && q.raw.length && q.kind !== "file_choice" ? `<pre class="raw">${esc(q.raw.join("\n"))}</pre>` : ""}
+      ${body}
+    </div>`;
+
+  const keyInput = $("#qKey");
+  if (keyInput) {
+    keyInput.focus();
+    keyInput.addEventListener("keydown", e => { if (e.key === "Enter") sendKey(); });
+    $("#qKeyGo").onclick = sendKey;
+  }
+  const dirInput = $("#qDir");
+  if (dirInput) {
+    dirInput.focus();
+    dirInput.addEventListener("keydown", e => { if (e.key === "Enter") sendDir(); });
+    $("#qDirGo").onclick = sendDir;
+  }
+  slot.querySelectorAll("[data-answer]").forEach(b => {
+    b.onclick = () => answer(b.dataset.answer);
+  });
+
+  function sendKey() {
+    const v = $("#qKey").value.trim();
+    if (v) answer(v);
+  }
+  function sendDir() {
+    const v = $("#qDir").value.trim().replace(/^"|"$/g, "");
+    if (v) answer(v);
+  }
+}
+
+function renderSummary(job) {
+  const slot = $("#summarySlot");
+  if (!job || job.status !== "done" || !job.summary) { slot.innerHTML = ""; return; }
+  const s = job.summary;
+  slot.innerHTML = `
+    <div class="summary">
+      <div><b style="color:var(--purple)">${s.updated}</b>updated</div>
+      <div><b style="color:${s.failed ? "var(--bad)" : "var(--muted)"}">${s.failed}</b>failed</div>
+      ${job.backup_root ? `<div style="align-self:center"><button class="small ghost" onclick="openThing('backups')">Open backup folder</button></div>` : ""}
+    </div>`;
+}
+
+function renderInfo(snap) {
+  $("#versionLine").textContent =
+    `App ${snap.app_version} · updater engine ${snap.engine_version} · Python ${snap.python}`;
+  const cfg = snap.config || {};
+  const rows = [
+    ["Mods folder", snap.mods_dir || "not found yet — you'll be asked"],
+    ["Nexus API key", snap.has_key ? "saved" : "not set"],
+    ["Vortex mods", cfg.vortex_mode === "update" ? "updated here" : cfg.vortex_mode === "skip" ? "skipped" : "ask each time"],
+    ["Mod Manager Download", cfg.nxm_registered ? "handled by this app" : "not taken over"],
+  ];
+  $("#infoKv").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+  $("#nxmStatus").textContent = cfg.nxm_registered
+    ? "This app currently opens nxm:// links. Vortex's own button won't reach Vortex while it does."
+    : "Not taken over — nxm:// links go wherever they did before.";
+  $("#nxmHint").textContent = snap.settings.free_mode === "nxm"
+    ? "Click “Mod Manager Download” on Nexus and the mod installs itself."
+    : "The updater opens each download page; save the file to your Downloads folder and it installs it as it arrives.";
+}
+
+function renderSettings(snap) {
+  const s = snap.settings;
+  $("#freeMode").value = s.free_mode;
+  if (document.activeElement !== $("#modsInput")) $("#modsInput").value = snap.mods_dir || "";
+  $("#keyHint").dataset.has = snap.has_key ? "1" : "";
+  $("#keyInput").placeholder = snap.has_key ? "A key is saved — paste a new one to replace it" : "Paste your personal API key";
+  $("#vortexMode").value = (snap.config || {}).vortex_mode || "";
+  $("#lastLog").textContent = (snap.last_log || []).slice(-25).join("\n") || "No log yet.";
+}
+
+async function refresh() {
+  try {
+    const snap = await api("/api/state");
+    state.snap = snap;
+    renderStatus(snap);
+    renderQuestion(snap.job);
+    renderSummary(snap.job);
+    renderLog(snap.job, snap.last_log);
+    renderInfo(snap);
+    renderSettings(snap);
+    if (snap.job && snap.job.status === "waiting") {
+      $("#statusText").textContent = "Waiting for you";
+    }
+  } catch (e) {
+    $("#statusText").textContent = "App stopped";
+    $("#statusPill").className = "pill bad";
+  }
+}
+
+/* ---------------- actions ---------------- */
+
+async function run(mode) {
+  const only = $("#onlyInput").value.split(",").map(s => s.trim()).filter(Boolean);
+  try {
+    await api("/api/run", {
+      mode, only,
+      install_components: $("#optComponents").checked,
+      force: $("#optForce").checked,
+    });
+    $("#summarySlot").innerHTML = "";
+    $("#log").scrollTop = 0;
+    refresh();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function answer(value) {
+  try { await api("/api/answer", { value }); refresh(); }
+  catch (e) { toast(e.message, true); }
+}
+
+function openThing(what) { api("/api/open", { what }).catch(e => toast(e.message, true)); }
+
+$("#btnUpdate").onclick = () => run("update");
+$("#btnCheck").onclick = () => run("check");
+$("#btnStop").onclick = async () => {
+  if (confirm("Stop the updater now? Mods already installed stay installed.")) {
+    await api("/api/cancel", {}); refresh();
+  }
+};
+$("#btnSaveKey").onclick = async () => {
+  const key = $("#keyInput").value.trim();
+  await api("/api/api-key", { key });
+  $("#keyInput").value = "";
+  toast(key ? "API key saved." : "API key cleared.");
+  refresh();
+};
+$("#btnSaveMods").onclick = async () => {
+  await api("/api/mods-dir", { path: $("#modsInput").value.trim() });
+  toast("Mods folder saved.");
+  refresh();
+};
+$("#freeMode").onchange = async (e) => {
+  await api("/api/settings", { free_mode: e.target.value });
+  refresh();
+};
+$("#vortexMode").onchange = async (e) => {
+  await api("/api/vortex", { mode: e.target.value });
+  refresh();
+};
+$("#btnNxmOn").onclick = async () => {
+  try {
+    const r = await api("/api/nxm", { on: true });
+    toast(r.previous ? "Done. Previous handler saved so “Give it back” can restore it." : "Done. Mod Manager Download now installs through this app.");
+    refresh();
+  } catch (e) { toast(e.message, true); }
+};
+$("#btnNxmOff").onclick = async () => {
+  try { await api("/api/nxm", { on: false }); toast("Restored."); refresh(); }
+  catch (e) { toast(e.message, true); }
+};
+$("#btnOpenFolder").onclick = () => openThing("folder");
+$("#btnOpenLogs").onclick = () => openThing("logs");
+$("#btnOpenBackups").onclick = () => openThing("backups");
+$("#lnkKeys").onclick = (e) => { e.preventDefault(); openThing("nexus-keys"); };
+$("#log").addEventListener("scroll", () => { /* scroll position kept on re-render */ });
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

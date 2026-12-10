@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""
+Bridge between the SDV Mod Updater UI and sdv_mod_updater.py.
+
+The engine file next to this one is the unmodified upstream script. This bridge
+does three things and nothing else:
+
+  1. serves the UI folder on 127.0.0.1 and opens it in the default browser,
+  2. runs the engine as a subprocess, feeding its questions back to the UI and
+     its answers back to the engine (stdin/stdout line protocol),
+  3. exposes a small JSON API the UI polls: settings, log, state, actions.
+
+Everything the engine writes to disk (config, state, log, backups) is unchanged,
+so this app and the .bat version can share the same folder.
+
+Run:  python bridge.py [--port 8765] [--no-open]
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import webbrowser
+from collections import deque
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+FROZEN = bool(getattr(sys, "frozen", False))   # running as the installed SDVModUpdater.exe
+HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+BUNDLE = Path(getattr(sys, "_MEIPASS", HERE))   # read-only files packed into the .exe
+
+
+def _find_engine() -> Path:
+    """The engine sits beside bridge.py when frozen, in python/ when run from source."""
+    for candidate in (BUNDLE / "sdv_mod_updater.py", HERE / "sdv_mod_updater.py",
+                      HERE / "python" / "sdv_mod_updater.py"):
+        if candidate.is_file():
+            return candidate
+    return BUNDLE / "sdv_mod_updater.py"
+
+
+ENGINE = _find_engine()
+UI_DIR = BUNDLE / "ui"
+APP_NAME = "SDV Mod Updater"
+
+
+def _version() -> str:
+    """The version is written once, in launcher.py: never keep a second copy here."""
+    try:
+        import launcher  # noqa: PLC0415 - only present in the app; the bridge can run alone
+        return launcher.APP_VERSION
+    except Exception:  # noqa: BLE001
+        m = re.search(r'^APP_VERSION = "([^"]+)"', Path(__file__).with_name("launcher.py").read_text(
+            encoding="utf-8"), re.M)
+        return m.group(1) if m else "0.0.0"
+
+
+APP_VERSION = _version()
+
+# Settings, log and backups live in one place per machine:
+#   installed .exe -> %LOCALAPPDATA%\SDV Mod Updater
+#   script/bat     -> next to bridge.py
+DATA_DIR = (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SDV Mod Updater") if FROZEN else HERE
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+CONFIG_PATH = DATA_DIR / "updater_config.json"
+STATE_PATH = DATA_DIR / "updater_state.json"
+LOG_PATH = DATA_DIR / "updater_log.txt"
+SETTINGS_PATH = DATA_DIR / "app_settings.json"
+
+# A question the engine is waiting on (printed by the engine, answered by us).
+QUESTION_PATTERNS = [
+    (re.compile(r"Paste its full path: ?$"), "mods_dir",
+     "Couldn't find your Stardew Valley Mods folder. Paste the full path to it."),
+    (re.compile(r"Number: ?$"), "file_choice",
+     "This mod has several main files. Which one do you use?"),
+    (re.compile(r"Your choice \(u/s, remembered for next time\): ?$"), "vortex",
+     "Some mods with updates were installed through Vortex. Update them here too, or skip them?"),
+    (re.compile(r"Close the game, then press Enter\.\.\. ?$"), "game_running",
+     "Stardew Valley / SMAPI is running. Close the game, then press Continue."),
+    (re.compile(r"Press Enter to close\.\.\. ?$"), "done", "Finished. Press Continue to close."),
+]
+# Copied into the engine's own interpreter at start-up. getpass writes its prompt with
+# sys.stderr.write(), which on Windows goes to the console: we send a copy down a pipe instead.
+STARTUP_TAP = r"""
+import os, sys
+_path = os.environ.pop('SDV_TAP_FILE', '')
+if _path:
+    _write = sys.stderr.write
+    def _tap(text):
+        try:
+            with open(_path, 'a', encoding='utf-8') as fh:
+                fh.write(str(text))
+        except OSError:
+            pass
+        return _write(text)
+    sys.stderr.write = _tap
+    sys.__stderr__.write = _tap
+    _getpass = __import__('getpass')
+    _raw = _getpass.getpass
+    def _getpass_tapped(prompt='Password: ', stream=None):
+        try:
+            with open(_path, 'a', encoding='utf-8') as fh:
+                fh.write(str(prompt))
+        except OSError:
+            pass
+        return _raw(prompt, sys.__stdout__)
+    _getpass.getpass = _getpass_tapped
+    sys.argv = sys.argv[1:]
+    _main = sys.argv[0]
+    import runpy
+    runpy.run_path(_main, run_name='__main__')
+"""
+
+KEY_PROMPT = re.compile(r"Paste it here \(it won't show as you paste\) and press Enter: ?$")
+
+
+class Job:
+    """One engine run."""
+
+    def __init__(self, args: list[str], mode: str):
+        self.id = f"{int(time.time() * 1000)}"
+        self.mode = mode            # "check" | "update" | "install"
+        self.args = args
+        self.started = datetime.now().isoformat(timespec="seconds")
+        self.status = "running"     # running | waiting | done | failed
+        self.question = None        # {"kind":..., "prompt":..., "lines":[...], "options":[...]}
+        self.question_lines: list[str] = []
+        self.exit_code = None
+        self.lines: deque = deque(maxlen=4000)
+        self.done_summary = None    # parsed "Updated N, failed M"
+        self.new_mods = 0
+        self.proc: subprocess.Popen | None = None
+        self.lock = threading.Lock()
+        self.backup_root = None
+        self.tap = None          # read end of the pipe the engine's stderr copy arrives on
+        self.tap_buf = ""
+
+
+class App:
+    def __init__(self):
+        self.job: Job | None = None
+        self.lock = threading.Lock()
+
+    # ---------------- settings ----------------
+    def settings(self) -> dict:
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data.setdefault("free_mode", "downloads")   # "downloads" | "nxm"
+        data.setdefault("open_folder_after", False)
+        return data
+
+    def save_settings(self, patch: dict) -> dict:
+        data = self.settings()
+        for k in ("free_mode", "open_folder_after", "last_mods_dir"):
+            if k in patch:
+                data[k] = patch[k]
+        SETTINGS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return data
+
+    # ---------------- engine config ----------------
+    def config(self) -> dict:
+        try:
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def write_config(self, data: dict) -> None:
+        tmp = CONFIG_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(CONFIG_PATH)
+
+    def has_key(self) -> bool:
+        return bool(os.environ.get("NEXUS_API_KEY") or self.config().get("api_key"))
+
+    def mods_dir(self) -> str | None:
+        cfg = self.config()
+        if cfg.get("mods_dir"):
+            return cfg["mods_dir"]
+        return self.settings().get("last_mods_dir")
+
+    # ---------------- running the engine ----------------
+    def busy(self) -> bool:
+        return bool(self.job and self.job.status in ("running", "waiting"))
+
+    def start(self, mode: str, only: list[str] | None = None,
+              force: bool = False, install_components: bool = False) -> Job:
+        if self.busy():
+            raise RuntimeError("A run is already in progress.")
+        # The engine reads its key once at start: never launch it without one.
+        if not self.has_key():
+            raise RuntimeError("Add your Nexus Mods API key in Setup first.")
+        # The engine is a plain Python script: always run it with a real python, never the frozen exe.
+        # (A frozen build unpacks bridge.py to a temp folder, so DATA_DIR is passed on explicitly.)
+        python = sys.executable
+        if FROZEN:
+            python = shutil.which("python") or shutil.which("py") or ""
+            if not python:
+                job.status = "failed"
+                job.lines.append("! The updater needs Python 3.8+ to run its engine: install it from "
+                                 "python.org (tick \"Add python.exe to PATH\") and start this app again.")
+                return
+        args = [python, "-u", "-c", STARTUP_TAP, str(ENGINE), "--no-pause"]
+        if mode == "check":
+            args.append("--check")
+        elif mode == "update":
+            args.append("--yes")
+        elif mode == "install":
+            args += ["--yes", "--force"]
+        if force and mode != "install":
+            args.append("--force")
+        if install_components:
+            args.append("--install-new-components")
+        md = self.mods_dir()
+        if md:
+            args += ["--mods-dir", md]
+        for item in only or []:
+            args += ["--only", item]
+        job = Job(args, mode)
+        self.job = job
+        threading.Thread(target=self._run, args=(job,), daemon=True).start()
+        return job
+
+    def _run(self, job: Job) -> None:
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        tap_path = Path(tempfile.gettempdir()) / f"sdv_tap_{job.id}.txt"
+        try:
+            tap_path.unlink()
+        except OSError:
+            pass
+        job.tap = tap_path
+        env["SDV_TAP_FILE"] = str(tap_path)
+        if FROZEN:
+            env["PYTHONPATH"] = str(BUNDLE)
+            env["SDV_DATA_DIR"] = str(DATA_DIR)
+        try:
+            # The engine gets a real console window of its own: getpass writes its questions there
+            # (it never uses Python's stdout), and the screen reader below reads them back.
+            flags = 0
+            if sys.platform == "win32":
+                flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+            job.proc = subprocess.Popen(
+                job.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, cwd=str(DATA_DIR), env=env,
+                bufsize=0, creationflags=flags,
+            )
+        except Exception as e:  # noqa: BLE001
+            job.status = "failed"
+            job.lines.append(f"! Could not start the updater: {e}")
+            return
+
+        proc = job.proc
+        assert proc and proc.stdout
+
+        activity = {"last": time.time()}
+
+        def pump():
+            # Text lines arrive through the engine's own stdout. Prompts come from getpass, which
+            # writes to the console directly and never reaches our pipe, so the watcher below reads
+            # the engine's console window whenever this stream has gone quiet.
+            buf = ""
+            while True:
+                raw = proc.stdout.read(1)
+                if not raw:
+                    break
+                activity["last"] = time.time()
+                try:
+                    ch = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    ch = raw.decode("utf-8", errors="replace")
+                if ch in ("\r", "\n"):
+                    text, buf = buf, ""
+                    self._line(job, text, is_prompt=self._is_prompt(text))
+                    continue
+                buf += ch
+
+        def watcher():
+            since = 0.0
+            last_seen = None
+            while proc.poll() is None:
+                time.sleep(0.4)
+                if job.status == "waiting":
+                    since = 0.0
+                    continue
+                quiet = time.time() - activity["last"]
+                if quiet < 1.2:
+                    since = 0.0
+                    continue
+                since += 0.4
+                if since < 1.2:
+                    continue
+                text = self._console_text(job)
+                if not text or text == last_seen:
+                    continue
+                prompt = self._prompt_text(text)
+                if prompt:
+                    last_seen = text
+                    self._line(job, prompt, is_prompt=True)
+
+        threading.Thread(target=watcher, daemon=True).start()
+        pump()
+        code = proc.wait()
+        job.exit_code = code
+        if job.status == "waiting":
+            job.status = "failed"
+            job.lines.append("! The updater stopped without finishing.")
+        else:
+            job.status = "done" if code == 0 else ("done" if code == 2 else "failed")
+        # Find the backup folder of this run, for the "Open backups" button.
+        try:
+            backups = Path(self.mods_dir() or "").parent / "ModBackups"
+            if backups.is_dir():
+                job.backup_root = str(max(backups.iterdir(), key=lambda p: p.stat().st_mtime))
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _is_prompt(text: str) -> bool:
+        return bool(KEY_PROMPT.search(text)) or any(p.search(text) for p, _, _ in QUESTION_PATTERNS)
+
+    @staticmethod
+    def _prompt_text(screen: str) -> str | None:
+        """The question line at the end of the console, if the engine is waiting for an answer."""
+        tail = screen.replace("\r", "\n").split("\n")[-12:]
+        for line in reversed(tail):
+            line = line.strip()
+            if not line:
+                continue
+            if KEY_PROMPT.search(line) or any(p.search(line) for p, _, _ in QUESTION_PATTERNS):
+                return line
+            if line.startswith(("Stardew Valley Mod Updater", ">", "  ", "-")):
+                continue
+        return None
+
+    def _console_text(self, job: Job) -> str:
+        """The questions the engine printed on its console since we last looked.
+
+        getpass writes its prompt straight to the console, so a tap installed in the engine's
+        interpreter (STARTUP_TAP, see _run) sends a copy of it down a private pipe.
+        """
+        if not job.tap:
+            return ""
+        try:
+            text = Path(job.tap).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        if not text:
+            return ""
+        job.tap_buf = text[-4000:]
+        return job.tap_buf
+
+    def _line(self, job: Job, text: str, is_prompt: bool) -> None:
+        text = text.replace("\x1b[K", "").rstrip()
+        if is_prompt:
+            self._prompt(job, text)
+            return
+        if not text.strip():
+            return
+        job.lines.append(text)
+        m = re.search(r"^Done\. Updated (\d+), failed (\d+)\.", text)
+        if m:
+            job.done_summary = {"updated": int(m.group(1)), "failed": int(m.group(2))}
+        m = re.search(r"^Old versions backed up in: (.+)$", text)
+        if m:
+            job.backup_root = m.group(1)
+        m = re.search(r"^Found (\d+) mods", text)
+        if m:
+            job.new_mods = int(m.group(1))
+
+    def _prompt(self, job: Job, text: str) -> None:
+        if KEY_PROMPT.search(text):
+            job.status = "waiting"
+            job.question = {
+                "kind": "api_key",
+                "prompt": "Paste your personal Nexus Mods API key. Get it from the bottom of "
+                          "nexusmods.com/settings/api-keys — it is stored in updater_config.json next to the updater.",
+                "secret": True,
+                "options": [],
+            }
+            return
+        for pattern, kind, prompt in QUESTION_PATTERNS:
+            if pattern.search(text):
+                job.status = "waiting"
+                job.question_lines = []
+                options: list[str] = []
+                if kind == "file_choice":
+                    # The engine prints the options before the "Number:" prompt.
+                    options = [ln.strip() for ln in job.question_lines if re.match(r"^\s*\d+\. ", ln)]
+                job.question = {"kind": kind, "prompt": prompt, "options": options,
+                                "raw": job.question_lines[-8:], "secret": False}
+                return
+        job.question_lines.append(text)
+        if job.status == "waiting":
+            job.question = {**(job.question or {}), "raw": job.question_lines[-8:]}
+
+    def answer(self, value: str) -> None:
+        job = self.job
+        if not job or job.status != "waiting" or not job.proc or not job.proc.stdin:
+            raise RuntimeError("The updater isn't waiting for an answer.")
+        with job.lock:
+            try:
+                # A typed key never belongs in the log or on screen.
+                job.proc.stdin.write(value.encode("utf-8") + b"\n")
+                job.proc.stdin.flush()
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"Couldn't send that to the updater: {e}") from e
+            job.lines.append(("> " + ("*" * 8 if job.question and job.question.get("secret") else value)))
+            job.question = None
+            job.question_lines = []
+            job.status = "running"
+
+    def cancel(self) -> None:
+        job = self.job
+        if job and job.proc and job.status in ("running", "waiting"):
+            job.lines.append("! Stopped by you.")
+            job.status = "done"
+            try:
+                job.proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---------------- log + status ----------------
+    def tail_log(self, n: int = 400) -> list[str]:
+        try:
+            with LOG_PATH.open("r", encoding="utf-8", errors="replace") as f:
+                return [ln.rstrip() for ln in deque(f, maxlen=n)]
+        except OSError:
+            return []
+
+    def snapshot(self) -> dict:
+        job = self.job
+        return {
+            "app_version": APP_VERSION,
+            "engine_version": self._engine_version(),
+            "ui_ok": (UI_DIR / "index.html").is_file(),
+            "python": sys.version.split()[0],
+            "settings": self.settings(),
+            "config": {k: v for k, v in self.config().items() if k != "api_key"},
+            "has_key": self.has_key(),
+            "mods_dir": self.mods_dir(),
+            "job": None if not job else {
+                "id": job.id, "mode": job.mode, "status": job.status,
+                "started": job.started, "exit_code": job.exit_code,
+                "question": job.question, "summary": job.done_summary,
+                "backup_root": job.backup_root, "lines": list(job.lines)[-1200:],
+            },
+            "last_log": self.tail_log(60) if not job else [],
+        }
+
+    @staticmethod
+    def _engine_version() -> str:
+        try:
+            m = re.search(r'^APP_VERSION = "([^"]+)"', ENGINE.read_text(encoding="utf-8"), re.M)
+            return m.group(1) if m else "?"
+        except OSError:
+            return "?"
+
+    # ---------------- installs ----------------
+    def install_nxm(self) -> str:
+        """Make the app's engine the nxm:// handler (needs --nxm to point at this bridge)."""
+        if sys.platform != "win32":
+            raise RuntimeError("Mod Manager Download links only work on Windows.")
+        cmd = (f'"{sys.executable}" --nxm "%1"' if FROZEN
+               else f'"{sys.executable}" "{Path(__file__).resolve()}" --nxm "%1"')
+        import winreg  # type: ignore
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\nxm\shell\open\command") as k:
+                previous = winreg.QueryValueEx(k, "")[0]
+        except OSError:
+            previous = None
+        cfg = self.config()
+        if previous and previous != cmd and "sdv_mod_updater" not in previous.lower() and "bridge.py" not in previous.lower():
+            cfg["nxm_previous"] = previous
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\nxm") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:NXM Protocol")
+            winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\nxm\shell\open\command") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, cmd)
+        cfg["nxm_registered"] = True
+        self.write_config(cfg)
+        return previous or ""
+
+    def uninstall_nxm(self) -> str:
+        import winreg  # type: ignore
+        cfg = self.config()
+        previous = cfg.pop("nxm_previous", None)
+        try:
+            if previous:
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\nxm\shell\open\command") as k:
+                    winreg.SetValueEx(k, "", 0, winreg.REG_SZ, previous)
+            else:
+                for sub in (r"\shell\open\command", r"\shell\open", r"\shell", ""):
+                    try:
+                        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\nxm" + sub)
+                    except OSError:
+                        pass
+        finally:
+            cfg["nxm_registered"] = False
+            self.write_config(cfg)
+        return previous or ""
+
+
+APP = App()
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"SDVModUpdaterUI/{APP_VERSION}"
+
+    def log_message(self, *a):  # keep the console quiet
+        pass
+
+    def _json(self, data, code=200):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        return json.loads(self.rfile.read(n).decode("utf-8"))
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/state":
+            return self._json(APP.snapshot())
+        if path == "/api/health":
+            return self._json({"ok": True, "version": APP_VERSION})
+        if path.startswith("/api/"):
+            return self._json({"error": "not found"}, 404)
+        return self._static(path)
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        try:
+            body = self._body()
+            if path == "/api/run":
+                mode = body.get("mode", "check")
+                only = body.get("only") or []
+                job = APP.start(mode, only=only, force=bool(body.get("force")),
+                                install_components=bool(body.get("install_components")))
+                return self._json({"ok": True, "job": job.id})
+            if path == "/api/answer":
+                APP.answer(str(body.get("value", "")))
+                return self._json({"ok": True})
+            if path == "/api/cancel":
+                APP.cancel()
+                return self._json({"ok": True})
+            if path == "/api/settings":
+                return self._json({"ok": True, "settings": APP.save_settings(body)})
+            if path == "/api/mods-dir":
+                cfg = APP.config()
+                cfg["mods_dir"] = str(body.get("path", "")).strip()
+                APP.write_config(cfg)
+                APP.save_settings({"last_mods_dir": cfg["mods_dir"]})
+                return self._json({"ok": True, "mods_dir": cfg["mods_dir"]})
+            if path == "/api/api-key":
+                cfg = APP.config()
+                key = str(body.get("key", "")).strip()
+                if key:
+                    cfg["api_key"] = key
+                else:
+                    cfg.pop("api_key", None)
+                APP.write_config(cfg)
+                return self._json({"ok": True, "has_key": APP.has_key()})
+            if path == "/api/vortex":
+                cfg = APP.config()
+                cfg["vortex_mode"] = body.get("mode") if body.get("mode") in ("update", "skip") else None
+                if not cfg["vortex_mode"]:
+                    cfg.pop("vortex_mode", None)
+                APP.write_config(cfg)
+                return self._json({"ok": True})
+            if path == "/api/nxm":
+                if body.get("on"):
+                    prev = APP.install_nxm()
+                    return self._json({"ok": True, "previous": prev})
+                prev = APP.uninstall_nxm()
+                return self._json({"ok": True, "previous": prev})
+            if path == "/api/open":
+                what = body.get("what")
+                target = {
+                    "folder": APP.mods_dir(),
+                    "backups": APP.job.backup_root if APP.job else None,
+                    "logs": str(DATA_DIR),
+                    "nexus-keys": "https://next.nexusmods.com/settings/api-keys",
+                }.get(what)
+                if target:
+                    if what == "nexus-keys":
+                        webbrowser.open(target)
+                    else:
+                        os.startfile(target)  # noqa: S606 (Windows)
+                return self._json({"ok": True})
+            return self._json({"error": "not found"}, 404)
+        except Exception as e:  # noqa: BLE001
+            return self._json({"error": str(e)}, 400)
+
+    def _static(self, path: str):
+        rel = "index.html" if path in ("", "/") else path.lstrip("/")
+        target = (UI_DIR / rel).resolve()
+        if UI_DIR.resolve() not in target.parents and target != UI_DIR.resolve():
+            return self._json({"error": "forbidden"}, 403)
+        if not target.is_file():
+            return self._json({"error": "not found"}, 404)
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") or "javascript" in ctype else ""))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def ensure_api_key() -> None:
+    """The installed app has never asked for a Nexus key: copy one from the old script folder."""
+    if CONFIG_PATH.exists() or os.environ.get("NEXUS_API_KEY"):
+        return
+    for candidate in (Path.home() / ".abacusai-bot" / "session-home" / "sdv-app" / "python",
+                      Path.home() / "AppData" / "Roaming" / "SDV Mod Updater"):
+        cfg = candidate / "updater_config.json"
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if data.get("api_key"):
+            data.pop("mods_dir", None)
+            CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            print(f"Imported your saved Nexus API key from {cfg}")
+            return
+
+
+def free_port(preferred: int) -> int:
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return s.getsockname()[1]
+            except OSError:
+                continue
+    return 0
+
+
+def _open_window(url: str, port: int) -> None:
+    """Show the app in its own window. Falls back to the default browser if no WebView is available."""
+    try:
+        import webview  # pywebview: WebView2 on Windows
+    except ImportError:
+        print("pywebview is not installed - opening in your browser instead.")
+        webbrowser.open(url)
+        return
+    try:
+        window = webview.create_window(APP_NAME, url, width=1120, height=820,
+                                       min_size=(760, 560), text_select=True)
+        window.on_closed += lambda: os._exit(0)   # closing the window quits the app
+        webview.start()          # blocks until the window is closed
+    except Exception as e:  # noqa: BLE001
+        print(f"Could not open the app window ({e}) - opening in your browser instead.")
+        webbrowser.open(url)
+        return
+    finally:
+        # Closing the window ends the app: stop the local server too.
+        pass
+    os._exit(0)
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    if "--nxm" in argv:
+        # Windows opened an nxm:// link. Hand it to the engine directly, as before.
+        url = argv[argv.index("--nxm") + 1] if argv.index("--nxm") + 1 < len(argv) else ""
+        subprocess.run([sys.executable, str(ENGINE), "--nxm", url, "--no-pause"], cwd=str(DATA_DIR))
+        return 0
+    ensure_api_key()
+    port = 8765
+    if "--port" in argv:
+        port = int(argv[argv.index("--port") + 1])
+    port = free_port(port)
+    url = f"http://127.0.0.1:{port}/"
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"SDV Mod Updater UI {APP_VERSION} - {url}")
+    print("The app opens in its own window. Close the window to stop it.")
+    if "--browser" in argv:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    else:
+        # Own window, not a browser tab: a native WebView2 window showing the same page.
+        threading.Thread(target=_open_window, args=(url, port), daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        APP.cancel()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -50,6 +50,41 @@ Options (add after the command, e.g. `Update Mods.bat --check`):
 | `--install-new-components` | also install extra parts that come in an update's download |
 | `--reset-key` | enter a new API key |
 
+## Desktop app (this is what the installer ships)
+
+`app/` is the window the installer puts on your PC: the same engine, in a real window instead of a
+console, with a one-click build and two test passes. It is plain Python plus one HTML file — no framework.
+
+```
+app\bridge.py          local server: runs the engine, relays its output, turns its console
+                       questions (API key, multi-file mods, Vortex) into prompts in the window
+app\ui\index.html      the whole UI in one file
+app\launcher.py        entry point of the built exe; the only copy of the app's version
+app\python\            the engine copy the app bundles (same script, plus SDV_DATA_DIR so the
+                       app and the engine share one settings folder)
+app\tools\             version bumping and the two test passes
+app\installer\         Inno Setup script and icon
+```
+
+Run it from source:
+
+```
+python -m pip install pywebview
+cd app
+python bridge.py                 # own window;  --browser opens it in your browser instead
+```
+
+Build a release (bumps the version, builds the exe, tests it, builds the installer, installs it into a
+throwaway folder, tests that, uninstalls it — any failure stops the build):
+
+```
+cd app
+build_installer.bat              # patch bump;  minor | major | 2.3.1 | same also work
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, how the console-question bridge works, and
+what the two test passes check.
+
 ## Building the installer (for the author)
 **On your PC:** double-click `build_installer.bat`. It sets up its own Python 3.12 build environment and Inno Setup if needed (your normal Python is untouched), then puts `SDV Mod Updater Setup <version>.exe` in the `dist` folder.
 

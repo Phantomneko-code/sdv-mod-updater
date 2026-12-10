@@ -1,0 +1,88 @@
+; Inno Setup script for SDV Mod Updater
+; Build with build_installer.bat, which puts SDVModUpdater.exe in dist\ first.
+
+#define AppName "SDV Mod Updater"
+#define AppVersion "1.1.1"
+#define EngineVersion "1.2.1"
+#define AppExe "SDVModUpdater.exe"
+#define AppPublisher "Phantomneko"
+#define AppCopyright "MIT License"
+#define AppRepo "https://github.com/Phantomneko-code/sdv-mod-updater"
+#define AppURL AppRepo
+
+[Setup]
+AppId={{9C1B7A54-3F0E-4D2B-9E7A-5B8C2D1F6A31}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion} (updater engine {#EngineVersion})
+AppPublisher={#AppPublisher}
+AppCopyright={#AppCopyright}
+AppSupportURL={#AppURL}
+AppUpdatesURL={#AppURL}
+DefaultDirName={autopf}\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+OutputDir=..\dist
+OutputBaseFilename=SDV Mod Updater Setup {#AppVersion}
+SetupIconFile=app.ico
+VersionInfoVersion={#AppVersion}.0
+VersionInfoCompany={#AppPublisher}
+VersionInfoDescription={#AppName} Setup
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersion}
+VersionInfoCopyright={#AppCopyright}
+UninstallDisplayIcon={app}\{#AppExe}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
+Name: "startup"; Description: "Start the updater when I sign in to Windows"; GroupDescription: "Shortcuts:"; Flags: unchecked
+
+[Files]
+Source: "..\dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
+Source: "..\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\app.ico"
+Name: "{group}\Updater log and settings folder"; Filename: "{localappdata}\SDV Mod Updater"
+Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
+Name: "{userstartup}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: startup
+
+[Run]
+Filename: "{app}\{#AppExe}"; Description: "Start {#AppName} now"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Settings, log and (optionally) backups stay in %LOCALAPPDATA%\SDV Mod Updater, so an update
+; keeps the API key. They are removed only if the user ticks the box below.
+Type: filesandordirs; Name: "{localappdata}\SDV Mod Updater"
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Answer: Integer;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    if DirExists(ExpandConstant('{localappdata}\SDV Mod Updater')) then
+    begin
+      Answer := MsgBox('Also delete your saved settings, log and API key?' + #13#10 +
+                       'Your mod backups (ModBackups next to the Mods folder) are never touched.',
+                       mbConfirmation, MB_YESNO);
+      if Answer = IDNO then
+        ;
+    end;
+  end;
+end;
