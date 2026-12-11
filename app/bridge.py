@@ -52,6 +52,7 @@ def _find_engine() -> Path:
 
 ENGINE = _find_engine()
 UI_DIR = BUNDLE / "ui"
+_WHERE = f"bundle={BUNDLE} engine={ENGINE} ui={UI_DIR}"   # written to launch.log at start, for exactly this kind of hunt
 APP_NAME = "SDV Mod Updater"
 
 
@@ -180,6 +181,86 @@ class Job:
         self.tap_buf = ""
 
 
+# --------------------------------------------------------------------------
+# A cache for the engine's Nexus answers
+# --------------------------------------------------------------------------
+
+# A check asks Nexus twice per mod (its page, then its files), and both answers stay good for a
+# while. The app keeps them for this run and the next, so a second check costs a fraction of the
+# first, and going from Check to Update asks Nexus nothing it already knows.
+NEXUS_CACHE_PATH = DATA_DIR / "nexus_cache.json"
+NEXUS_CACHE_TTL = 30 * 60                      # seconds a cached answer is used
+_NEXUS_CACHE: dict[str, tuple[float, object]] = {}
+
+
+def _cache_load() -> None:
+    try:
+        raw = json.loads(NEXUS_CACHE_PATH.read_text(encoding="utf-8"))
+        now = time.time()
+        for path, (at, value) in raw.items():
+            if now - at < NEXUS_CACHE_TTL:
+                _NEXUS_CACHE[path] = (at, value)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _cache_save() -> None:
+    try:
+        NEXUS_CACHE_PATH.write_text(json.dumps(_NEXUS_CACHE), encoding="utf-8")
+    except OSError:
+        pass
+
+
+CACHE_HOOK = r"""
+# Installed into the engine's interpreter before it runs: answers it has already had from Nexus
+# come from the app's cache instead of the network.
+import os, sys, json, time
+_p = os.environ.get('SDV_NEXUS_CACHE', '')
+_ttl = float(os.environ.get('SDV_NEXUS_CACHE_TTL', '1800'))
+if _p:
+    def _install():
+        import urllib.request
+        try:
+            _data = json.load(open(_p, encoding='utf-8'))
+        except (OSError, ValueError):
+            _data = {}
+        _now = time.time()
+        _real = urllib.request.urlopen
+        _hits = {'n': 0}
+
+        def _urlopen(req, *a, **kw):
+            url = getattr(req, 'full_url', req)
+            if 'api.nexusmods.com' not in str(url):
+                return _real(req, *a, **kw)
+            key = str(url).split('api.nexusmods.com', 1)[1]
+            hit = _data.get(key)
+            if hit and _now - hit[0] < _ttl:
+                _hits['n'] += 1
+                return _Fake(json.dumps(hit[1]).encode())
+            resp = _real(req, *a, **kw)
+            try:
+                body = resp.read()
+                _data[key] = [time.time(), json.loads(body.decode('utf-8'))]
+                json.dump(_data, open(_p, 'w', encoding='utf-8'))
+                return _Fake(body)
+            except Exception:
+                return resp
+
+        class _Fake:
+            def __init__(self, body): self._body = body
+            def read(self, *a): return self._body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def close(self): pass
+
+        urllib.request.urlopen = _urlopen
+    try:
+        _install()
+    except Exception:
+        pass
+"""
+
+
 class App:
     def __init__(self):
         self.job: Job | None = None
@@ -237,15 +318,15 @@ class App:
             raise RuntimeError("Add your Nexus Mods API key in Setup first.")
         # The engine is a plain Python script: always run it with a real python, never the frozen exe.
         # (A frozen build unpacks bridge.py to a temp folder, so DATA_DIR is passed on explicitly.)
+        # In a frozen build sys.executable is this exe, which PyInstaller turns back into a Python
+        # interpreter when it is given a script - so the engine runs on the interpreter already
+        # inside the app. Nothing else is needed on the machine, and nothing can pick up a stray
+        # "python" from PATH (which used to open its own console window).
         python = sys.executable
-        if FROZEN:
-            python = shutil.which("python") or shutil.which("py") or ""
-            if not python:
-                job.status = "failed"
-                job.lines.append("! The updater needs Python 3.8+ to run its engine: install it from "
-                                 "python.org (tick \"Add python.exe to PATH\") and start this app again.")
-                return
-        args = [python, "-u", "-c", STARTUP_TAP, str(ENGINE), "--no-pause"]
+        # The cache hook runs first, then the tap, then the engine itself.
+        _cache_load()
+        prelude = CACHE_HOOK + "\n" + STARTUP_TAP
+        args = [python, "-u", "-c", prelude, str(ENGINE), "--no-pause"]
         if mode == "check":
             args.append("--check")
         elif mode == "update":
@@ -277,6 +358,8 @@ class App:
             pass
         job.tap = tap_path
         env["SDV_TAP_FILE"] = str(tap_path)
+        env["SDV_NEXUS_CACHE"] = str(NEXUS_CACHE_PATH)
+        env["SDV_NEXUS_CACHE_TTL"] = str(NEXUS_CACHE_TTL)
         if FROZEN:
             env["PYTHONPATH"] = str(BUNDLE)
             env["SDV_DATA_DIR"] = str(DATA_DIR)
@@ -763,6 +846,7 @@ def main(argv=None) -> int:
         subprocess.run([sys.executable, str(ENGINE), "--nxm", url, "--no-pause"], cwd=str(DATA_DIR))
         return 0
     ensure_api_key()
+    _cache_load()
     port = 8765
     if "--port" in argv:
         port = int(argv[argv.index("--port") + 1])
@@ -773,6 +857,7 @@ def main(argv=None) -> int:
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     # The token goes into the log the app already writes: that is how a test (or you) can reach
     # this launch's API. It is per launch and useless once the app stops.
+    say(_WHERE)
     say(f"SDV Mod Updater UI {APP_VERSION} - http://127.0.0.1:{port}/?{TOKEN_QUERY}={TOKEN}")
     say("The app opens in its own window. Close the window to stop it.")
     if "--browser" in argv:

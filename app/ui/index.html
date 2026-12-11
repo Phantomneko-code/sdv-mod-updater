@@ -65,7 +65,13 @@
     -webkit-font-smoothing: antialiased;
     min-height: 100vh;
   }
-  .wrap { max-width: 1040px; margin: 0 auto; padding: 24px 20px 64px; }
+  /* Fill the window: on a maximised or full-screen window the content uses the whole width,
+     instead of sitting in a fixed box with empty margins on both sides. */
+  .wrap { max-width: none; margin: 0; padding: 24px 28px 64px; }
+  @media (min-width: 1500px) {
+    /* Very wide screens: give the log the extra room and let the settings columns stay readable. */
+    .grid2 { grid-template-columns: minmax(420px, 1fr) minmax(420px, 1fr); }
+  }
 
   header.top { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
   header.top h1 {
@@ -145,8 +151,11 @@
   #log {
     font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
     background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
-    padding: 12px 14px; height: 320px; overflow: auto; white-space: pre-wrap;
+    padding: 12px 14px; overflow: auto; white-space: pre-wrap;
     word-break: break-word; margin: 0;
+    /* Tall enough to read, and it grows with the window: the page is a column, so the log
+       takes whatever height is left after the cards, from 320px up to the window. */
+    height: clamp(320px, 52vh, 1200px);
   }
   #log .l-update { color: var(--purple); }
   #log .l-fail { color: var(--red); }
@@ -210,7 +219,7 @@
     <div id="summarySlot"></div>
 
     <h2 style="margin-top:24px">Log</h2>
-    <pre id="log" tabindex="0" aria-live="polite" aria-label="Updater log"><span class="empty">Nothing yet. Press “Check &amp; update” to scan your Mods folder.</span></pre>
+    <pre id="log" class="fill" tabindex="0" aria-live="polite" aria-label="Updater log"><span class="empty">Nothing yet. Press “Check &amp; update” to scan your Mods folder.</span></pre>
 
     <details class="adv">
       <summary>Advanced</summary>

@@ -5,7 +5,7 @@
 ; build_installer.bat passes the version in (/DAppVersion=...). The default below is only for a
 ; manual compile; tools/bump_version.py keeps it in step with launcher.py.
 #ifndef AppVersion
-  #define AppVersion "1.1.6"
+  #define AppVersion "1.1.7"
 #endif
 #define EngineVersion "1.2.1"
 #define AppExe "SDVModUpdater.exe"
@@ -74,8 +74,7 @@ Filename: "{app}\{#AppExe}"; Description: "Start {#AppName} now"; Flags: nowait 
 
 [UninstallDelete]
 ; Settings, log and (optionally) backups stay in %LOCALAPPDATA%\SDV Mod Updater, so an update
-; keeps the API key. They are removed only if the user ticks the box below.
-Type: filesandordirs; Name: "{localappdata}\SDV Mod Updater"
+; keeps the API key. Nothing is removed here: the code below asks, and deletes only on Yes.
 
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -89,8 +88,8 @@ begin
       Answer := MsgBox('Also delete your saved settings, log and API key?' + #13#10 +
                        'Your mod backups (ModBackups next to the Mods folder) are never touched.',
                        mbConfirmation, MB_YESNO);
-      if Answer = IDNO then
-        ;
+      if Answer = IDYES then
+        DelTree(ExpandConstant('{localappdata}\SDV Mod Updater'), True, True, True);
     end;
   end;
 end;
