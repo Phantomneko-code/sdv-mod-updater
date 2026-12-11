@@ -20,3 +20,6 @@ app/app_settings.json
 app/updater_log.txt
 app/updater_state.json
 app/__pycache__/
+
+# Notes for the Nexus listing page (my own copy, not part of the project)
+nexus-listing.md
