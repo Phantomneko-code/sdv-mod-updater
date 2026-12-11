@@ -67,9 +67,11 @@ def write(version: str) -> None:
     VERSION_INFO.write_text(text, encoding="utf-8")
 
     text = ISS.read_text(encoding="utf-8")
-    text, n = re.subn(r'#define AppVersion "[^"]+"', f'#define AppVersion "{version}"', text, count=1)
+    # The default sits under "#ifndef AppVersion"; build_installer.bat passes the real one with /D.
+    text, n = re.subn(r'(#ifndef AppVersion\s*\n\s*#define AppVersion )"[^"]+"',
+                      rf'\1"{version}"', text, count=1)
     if n != 1:
-        sys.exit("installer/SDVModUpdater.iss: AppVersion line not found")
+        sys.exit("installer/SDVModUpdater.iss: the #ifndef AppVersion default was not found")
     ISS.write_text(text, encoding="utf-8")
 
     if README.exists():

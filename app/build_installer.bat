@@ -104,7 +104,7 @@ echo.
 echo == 6/7  Building the installer
 rem An older Setup exe of another version would just sit there and confuse things.
 if exist "dist\SDV Mod Updater Setup *.exe" del /q "dist\SDV Mod Updater Setup *.exe"
-"%ISCC%" "installer\SDVModUpdater.iss" || goto :fail
+"%ISCC%" "/DAppVersion=!VERSION!" "installer\SDVModUpdater.iss" || goto :fail
 
 echo.
 echo == 7/7  Installing it for real and testing what it installs

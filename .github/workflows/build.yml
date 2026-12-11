@@ -1,0 +1,95 @@
+name: Build and test the app
+
+# Runs the app's own build and both test passes on every push and pull request:
+# it builds the exe, starts it, asks it questions, builds the installer, installs it
+# into a throwaway folder, starts what it installed, and uninstalls it.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The app is Windows-only: WebView2 for the window, Inno Setup for the installer.
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the build and runtime dependencies
+        run: python -m pip install --upgrade pip pyinstaller pywebview
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $iscc = Get-ChildItem "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ErrorAction SilentlyContinue
+          }
+          if (-not $iscc) { throw "Inno Setup (ISCC.exe) was not installed" }
+          Write-Host "ISCC: $($iscc.Source ?? $iscc.FullName)"
+
+      - name: Read the app version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path launcher.py -Pattern '^APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          Write-Host "app version $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      # Same steps as build_installer.bat, spelled out so each one is its own log section.
+      - name: Build the exe
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile --console
+          --name SDVModUpdater
+          --icon "${{ github.workspace }}\app\installer\app.ico"
+          --version-file "${{ github.workspace }}\app\version_info.txt"
+          --add-data "${{ github.workspace }}\app\ui;ui"
+          --add-data "${{ github.workspace }}\app\python\sdv_mod_updater.py;."
+          --hidden-import webview --hidden-import webview.platforms.edgechromium
+          --collect-all webview --collect-all clr_loader --collect-all pythonnet
+          --distpath dist --workpath build --specpath build
+          launcher.py
+
+      - name: Test the exe (starts, answers, runs the engine)
+        run: >
+          python tools\smoke_test.py dist\SDVModUpdater.exe
+          --expect-version ${{ steps.version.outputs.version }}
+
+      - name: Build the installer
+        run: >
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          "/DAppVersion=${{ steps.version.outputs.version }}"
+          "installer\SDVModUpdater.iss"
+        shell: pwsh
+
+      - name: Test the installer (installs, checks, uninstalls)
+        run: >
+          python tools\install_test.py
+          "dist\SDV Mod Updater Setup ${{ steps.version.outputs.version }}.exe"
+          --expect-version ${{ steps.version.outputs.version }}
+
+      - name: Upload what was built
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SDV-Mod-Updater-${{ steps.version.outputs.version }}
+          path: |
+            app/dist/SDVModUpdater.exe
+            app/dist/SDV Mod Updater Setup *.exe
+          if-no-files-found: warn
+          retention-days: 30
