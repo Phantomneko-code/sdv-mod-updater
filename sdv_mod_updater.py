@@ -61,7 +61,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "SDV-Mod-Updater"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 GAME = "stardewvalley"
 API_ROOT = "https://api.nexusmods.com/v1"
 FROZEN = bool(getattr(sys, "frozen", False))  # running as the installed .exe (no Python needed)
@@ -70,8 +70,15 @@ if os.environ.get("SDV_DATA_DIR"):
     SCRIPT_DIR = Path(os.environ["SDV_DATA_DIR"])
     SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
 elif FROZEN:
-    # The installed program keeps its settings and log in %LOCALAPPDATA%\SDV Mod Updater
-    SCRIPT_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SDV Mod Updater"
+    # The installed program keeps its settings and log in the system's usual place for app data:
+    # %LOCALAPPDATA% on Windows, ~/Library/Application Support on macOS, ~/.local/share on Linux.
+    if sys.platform == "win32":
+        _base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    elif sys.platform == "darwin":
+        _base = Path.home() / "Library" / "Application Support"
+    else:
+        _base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    SCRIPT_DIR = _base / "SDV Mod Updater"
     SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
 else:
     SCRIPT_DIR = Path(__file__).resolve().parent
@@ -706,6 +713,19 @@ def download_file(url: str, dest: Path) -> None:
     progress("\r" + " " * 60 + "\r")
 
 
+def downloads_folder() -> Path:
+    """Where the browser saves files. Linux desktops may name it in the user's own language."""
+    if platform.system() == "Linux":
+        try:
+            out = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True,
+                                 timeout=5).stdout.strip()
+            if out and Path(out).is_dir() and Path(out) != Path.home():
+                return Path(out)
+        except Exception:  # noqa: BLE001
+            pass
+    return Path.home() / "Downloads"
+
+
 def find_in_downloads(downloads: Path, file_name: str) -> Path | None:
     """Find a finished download, allowing for browser suffixes like ' (1)'."""
     if not file_name:
@@ -982,10 +1002,17 @@ def nxm_handler_command() -> str:
 
 def is_our_handler(command) -> bool:
     c = (command or "").lower()
-    return "sdv_mod_updater" in c or "sdv mod updater" in c
+    return any(x in c for x in ("sdv_mod_updater", "sdv mod updater", "sdvmodupdater", "sdv-mod-updater"))
 
 
 def read_nxm_handler():
+    if platform.system() == "Linux":
+        # The desktop file that opens nxm:// links, e.g. "sdv-mod-updater-nxm.desktop".
+        try:
+            return subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/nxm"],
+                                  capture_output=True, text=True, timeout=10).stdout.strip() or None
+        except Exception:  # noqa: BLE001
+            return None
     try:
         import winreg  # type: ignore
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, NXM_KEY + r"\shell\open\command") as k:
@@ -1420,7 +1447,9 @@ def main(argv=None) -> int:
             save_json_file(STATE_PATH, state)
             results["ok"].append(g.display_name)
         except PermissionError as e:
-            say(f"    ! Permission denied ({e}). Try running as administrator.")
+            say(f"    ! Permission denied ({e}). "
+                + ("Try running as administrator." if platform.system() == "Windows"
+                   else "Check that you can write to the Mods folder."))
             results["fail"].append(g.display_name)
         except Exception as e:  # noqa: BLE001
             say(f"    ! {e}")
@@ -1461,9 +1490,8 @@ def main(argv=None) -> int:
                 continue
             download_and_install(u, links[0]["URI"], f.get("file_name") or f"{g.nexus_id}.zip")
     elif nexus_jobs:
-        downloads = Path(args.downloads_dir or config.get("downloads_dir") or Path.home() / "Downloads")
-        use_nxm = (platform.system() == "Windows" and config.get("nxm_registered")
-                   and is_our_handler(read_nxm_handler()))
+        downloads = Path(args.downloads_dir or config.get("downloads_dir") or downloads_folder())
+        use_nxm = bool(config.get("nxm_registered") and is_our_handler(read_nxm_handler()))
         if use_nxm:
             say("\nFree account: I'll open each mod's download page. Click 'Slow download' and each mod\n"
                 "installs by itself. Press Ctrl+C to stop waiting.\n")
