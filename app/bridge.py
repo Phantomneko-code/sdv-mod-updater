@@ -81,6 +81,11 @@ DATA_DIR = (Path(os.environ["SDV_DATA_DIR"]) if os.environ.get("SDV_DATA_DIR")
             else (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SDV Mod Updater") if FROZEN
             else HERE)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+# The tests point the app at a throwaway folder; remember that before the line below sets it always.
+TEST_DATA_DIR = bool(os.environ.get("SDV_DATA_DIR"))
+# The engine runs in this process and reads SDV_DATA_DIR when it starts: point it at the same
+# folder, so the app and the engine use one settings file (run from source they used to differ).
+os.environ["SDV_DATA_DIR"] = str(DATA_DIR)
 CONFIG_PATH = DATA_DIR / "updater_config.json"
 STATE_PATH = DATA_DIR / "updater_state.json"
 LOG_PATH = DATA_DIR / "updater_log.txt"
@@ -99,8 +104,6 @@ QUESTION_PATTERNS = [
      "Couldn't find your Stardew Valley Mods folder. Paste the full path to it."),
     (re.compile(r"Number: ?$"), "file_choice",
      "This mod has several main files. Which one do you use?"),
-    (re.compile(r"Your choice \(u/s, remembered for next time\): ?$"), "vortex",
-     "Some mods with updates were installed through Vortex. Update them here too, or skip them?"),
     (re.compile(r"Close the game, then press Enter\.\.\. ?$"), "game_running",
      "Stardew Valley / SMAPI is running. Close the game, then press Continue."),
     (re.compile(r"Press Enter to close\.\.\. ?$"), "done", "Finished. Press Continue to close."),
@@ -111,6 +114,15 @@ QUESTION_PATTERNS = [
 KEY_PROMPT = re.compile(r"Paste it here \(it won't show as you paste\) and press Enter: ?$")
 
 LAUNCH_LOG = DATA_DIR / "launch.log"
+NXM_INBOX = DATA_DIR / "nxm_inbox"   # nxm:// links handed over by a second launch
+
+
+class _Stopped(BaseException):
+    """Raised inside the engine's own prints when the user presses Stop.
+
+    A BaseException, so the engine's "except Exception" blocks don't swallow it. The engine prints
+    nothing while it swaps mod folders, so a stop never lands half-way through a swap.
+    """
 
 
 def say(text: str) -> None:
@@ -142,13 +154,23 @@ class _Sink(io.TextIOBase):
         self.job = job
         self.buf = ""
 
+    def take_partial(self) -> str:
+        """Text printed without a newline yet: the prompt of an input() the engine is waiting on."""
+        text, self.buf = self.buf, ""
+        return text.rsplit("\r", 1)[-1]
+
     def write(self, text) -> int:
+        # Only the engine's own thread is stopped here: sys.stdout is shared by every thread while a
+        # run is going, and a print from the server or the inbox watcher must never be cut off.
+        if self.job.stop_requested and threading.get_ident() == self.job.thread_id:
+            raise _Stopped()
         if not isinstance(text, str):
             text = str(text)
         self.buf += text
         while "\n" in self.buf:
             line, self.buf = self.buf.split("\n", 1)
-            self.app._line(self.job, line.rstrip("\r"), is_prompt=False)
+            # Only what was drawn after the last carriage return is the real line.
+            self.app._line(self.job, line.rstrip("\r").rsplit("\r", 1)[-1], is_prompt=False)
         # A carriage return on its own means the engine is redrawing the same line: keep the tail.
         if "\r" in self.buf:
             self.buf = self.buf.rsplit("\r", 1)[1]
@@ -169,26 +191,34 @@ class _Answers(io.TextIOBase):
     reports end-of-input if the run is stopped, which is what ends a waiting engine cleanly.
     """
 
-    def __init__(self):
+    def __init__(self, app=None, sink=None):
         self.queue: "queue.Queue[str | None]" = queue.Queue()
         self.job = None
+        self.app = app
+        self.sink = sink
 
     def getpass(self, prompt="Password: ", stream=None) -> str:
-        self.job.lines.append(str(prompt).rstrip())
-        self.job.status = "waiting"
-        self.job.question = {"kind": "answer", "prompt": str(prompt).rstrip(), "secret": True}
+        if self.job.stop_requested:
+            raise _Stopped()
+        self.app._prompt(self.job, str(prompt).rstrip())
         value = self.queue.get()
-        self.job.status = "running"
-        self.job.question = None
         if value is None:
-            raise EOFError("stopped")
+            raise _Stopped()
         self.job.lines.append("> " + "*" * 8)
         return value
 
     def readline(self, size=-1) -> str:
+        if self.job.stop_requested:
+            raise _Stopped()
+        # input() has printed its prompt with no newline: turn it into a question for the page.
+        # Every input() becomes one, so the engine can never wait on something the page can't see.
+        prompt = self.sink.take_partial().strip() if self.sink else ""
+        if prompt:
+            self.job.lines.append(prompt)
+        self.app._prompt(self.job, prompt)
         value = self.queue.get()
         if value is None:
-            return ""      # end of input: input() raises EOFError, the engine stops waiting
+            raise _Stopped()
         self.job.lines.append("> " + value)
         return value + "\n"
 
@@ -201,12 +231,11 @@ class Job:
 
     def __init__(self, args: list[str], mode: str):
         self.id = f"{int(time.time() * 1000)}"
-        self.mode = mode            # "check" | "update" | "install"
+        self.mode = mode            # "check" | "update" | "install" | "nxm"
         self.args = args
         self.started = datetime.now().isoformat(timespec="seconds")
-        self.status = "running"     # running | waiting | done | failed
+        self.status = "running"     # running | waiting | stopping | done | failed
         self.question = None        # {"kind":..., "prompt":..., "lines":[...], "options":[...]}
-        self.question_lines: list[str] = []
         self.exit_code = None
         self.lines: deque = deque(maxlen=4000)
         self.done_summary = None    # parsed "Updated N, failed M"
@@ -215,89 +244,10 @@ class Job:
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
         self.backup_root = None
-        self.tap = None          # read end of the pipe the engine's stderr copy arrives on
-        self.tap_buf = ""
         self.answers = None      # the queue the engine's questions read their answers from
-
-
-# --------------------------------------------------------------------------
-# A cache for the engine's Nexus answers
-# --------------------------------------------------------------------------
-
-# A check asks Nexus twice per mod (its page, then its files), and both answers stay good for a
-# while. The app keeps them for this run and the next, so a second check costs a fraction of the
-# first, and going from Check to Update asks Nexus nothing it already knows.
-NEXUS_CACHE_PATH = DATA_DIR / "nexus_cache.json"
-NEXUS_CACHE_TTL = 30 * 60                      # seconds a cached answer is used
-_NEXUS_CACHE: dict[str, tuple[float, object]] = {}
-
-
-def _cache_load() -> None:
-    try:
-        raw = json.loads(NEXUS_CACHE_PATH.read_text(encoding="utf-8"))
-        now = time.time()
-        for path, (at, value) in raw.items():
-            if now - at < NEXUS_CACHE_TTL:
-                _NEXUS_CACHE[path] = (at, value)
-    except (OSError, ValueError, TypeError):
-        pass
-
-
-def _cache_save() -> None:
-    try:
-        NEXUS_CACHE_PATH.write_text(json.dumps(_NEXUS_CACHE), encoding="utf-8")
-    except OSError:
-        pass
-
-
-CACHE_HOOK = r"""
-# Installed into the engine's interpreter before it runs: answers it has already had from Nexus
-# come from the app's cache instead of the network.
-import os, sys, json, time
-_p = os.environ.get('SDV_NEXUS_CACHE', '')
-_ttl = float(os.environ.get('SDV_NEXUS_CACHE_TTL', '1800'))
-if _p:
-    def _install():
-        import urllib.request
-        try:
-            _data = json.load(open(_p, encoding='utf-8'))
-        except (OSError, ValueError):
-            _data = {}
-        _now = time.time()
-        _real = urllib.request.urlopen
-        _hits = {'n': 0}
-
-        def _urlopen(req, *a, **kw):
-            url = getattr(req, 'full_url', req)
-            if 'api.nexusmods.com' not in str(url):
-                return _real(req, *a, **kw)
-            key = str(url).split('api.nexusmods.com', 1)[1]
-            hit = _data.get(key)
-            if hit and _now - hit[0] < _ttl:
-                _hits['n'] += 1
-                return _Fake(json.dumps(hit[1]).encode())
-            resp = _real(req, *a, **kw)
-            try:
-                body = resp.read()
-                _data[key] = [time.time(), json.loads(body.decode('utf-8'))]
-                json.dump(_data, open(_p, 'w', encoding='utf-8'))
-                return _Fake(body)
-            except Exception:
-                return resp
-
-        class _Fake:
-            def __init__(self, body): self._body = body
-            def read(self, *a): return self._body
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            def close(self): pass
-
-        urllib.request.urlopen = _urlopen
-    try:
-        _install()
-    except Exception:
-        pass
-"""
+        self.stop_requested = False
+        self.thread_id = None    # the thread the engine runs on
+        self.sink = None         # its output; the unfinished last line is the live progress
 
 
 class App:
@@ -346,10 +296,10 @@ class App:
 
     # ---------------- running the engine ----------------
     def busy(self) -> bool:
-        return bool(self.job and self.job.status in ("running", "waiting"))
+        return bool(self.job and self.job.status in ("running", "waiting", "stopping"))
 
     def start(self, mode: str, only: list[str] | None = None,
-              force: bool = False, install_components: bool = False) -> Job:
+              force: bool = False, install_components: bool = False, nxm_url: str = "") -> Job:
         if self.busy():
             raise RuntimeError("A run is already in progress.")
         # The engine reads its key once at start: never launch it without one.
@@ -360,9 +310,10 @@ class App:
         # appear and there is no console to hide. (A frozen app re-launching itself as "python"
         # opened a second, blank app window and got no usable stdout: that is what hid the
         # Update button, because the engine's "N mod(s) have updates" never arrived.)
-        _cache_load()
         args = [str(ENGINE), "--no-pause"]
-        if mode == "check":
+        if mode == "nxm":
+            args += ["--nxm", nxm_url]
+        elif mode == "check":
             args.append("--check")
         elif mode == "update":
             args.append("--yes")
@@ -387,12 +338,12 @@ class App:
 
         Nothing is spawned: no second window, no console, no Python needed on the machine. The
         engine's prints are caught by swapping sys.stdout/sys.stderr for a sink for the duration
-        of the run, and its questions (getpass, and the numbered choices) are caught by the tap
-        installed below, which reads answers from the app instead of a console.
+        of the run, and its questions (getpass, and the numbered choices) are caught by _Answers, which reads answers from the app instead of a console.
         """
-        _cache_load()   # answers from the last check, so this run does not ask Nexus again
+        job.thread_id = threading.get_ident()
         sink = _Sink(self, job)
-        answers = _Answers()
+        job.sink = sink
+        answers = _Answers(self, sink)
         old_out, old_err, old_in, old_argv = sys.stdout, sys.stderr, sys.stdin, sys.argv
         old_dunder_out = sys.__stdout__
         old_getpass = getpass.getpass
@@ -407,12 +358,13 @@ class App:
             sys.stdin = answers
             sys.argv = list(job.args)
             getpass.getpass = answers.getpass
-            # The cache hook comes first (it only patches urllib), then the engine itself.
-            exec(compile(CACHE_HOOK, "<cache>", "exec"), {"__name__": "__cache__"})
+            answers.job = job
             runpy.run_path(str(ENGINE), run_name="__main__")
             code = 0
         except SystemExit as e:
             code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except _Stopped:
+            code = 130
         except BaseException as e:  # noqa: BLE001 - a broken engine must not take the app down
             job.lines.append(f"! The updater stopped: {type(e).__name__}: {e}")
             code = 1
@@ -420,20 +372,26 @@ class App:
             sys.stdout, sys.stderr, sys.stdin, sys.argv = old_out, old_err, old_in, old_argv
             sys.__stdout__ = old_dunder_out
             getpass.getpass = old_getpass
-            sink.flush()
+        rest = sink.take_partial().strip()
+        if rest:
+            job.lines.append(rest)
         job.exit_code = code
-        if job.status == "waiting":
+        job.question = None
+        if job.stop_requested:
+            job.lines.append("! Stopped by you.")
+            job.status = "done"
+        elif job.status == "waiting":
             job.status = "failed"
             job.lines.append("! The updater stopped without finishing.")
         else:
             job.status = "done" if code in (0, 2) else "failed"
-        # Find the backup folder of this run, for the "Open backups" button.
-        try:
-            backups = Path(self.mods_dir() or "").parent / "ModBackups"
-            if backups.is_dir():
+        # The "Open backups" button: the engine names the folder when it made one this run.
+        if not job.backup_root and job.done_summary and job.done_summary.get("updated"):
+            try:
+                backups = Path(self.mods_dir() or "").parent / "ModBackups"
                 job.backup_root = str(max(backups.iterdir(), key=lambda p: p.stat().st_mtime))
-        except Exception:  # noqa: BLE001
-            pass
+            except Exception:  # noqa: BLE001
+                pass
 
     @staticmethod
     def _is_prompt(text: str) -> bool:
@@ -475,30 +433,30 @@ class App:
             job.new_mods = int(m.group(1))
 
     def _prompt(self, job: Job, text: str) -> None:
+        """The engine is waiting on input(): describe the question for the page."""
+        recent = [ln for ln in list(job.lines)[-30:]]
+        question = None
         if KEY_PROMPT.search(text):
+            question = {"kind": "api_key", "secret": True, "options": [],
+                        "prompt": "Paste your personal Nexus Mods API key. Get it from the bottom of "
+                                  "nexusmods.com/settings/api-keys."}
+        else:
+            for pattern, kind, prompt in QUESTION_PATTERNS:
+                if pattern.search(text):
+                    options: list[str] = []
+                    if kind == "file_choice":
+                        # The engine prints the numbered options just before "Number:".
+                        options = [ln.strip() for ln in recent if re.match(r"^\s+[1-9]\d*\. ", ln)]
+                    question = {"kind": kind, "prompt": prompt, "options": options, "secret": False}
+                    break
+        if question is None:
+            # A question this app doesn't know yet: show it as it is, with a box for the answer.
+            question = {"kind": "answer", "prompt": text or "The updater is waiting for an answer.",
+                        "options": [], "secret": False}
+        question["raw"] = recent[-8:]
+        with job.lock:
+            job.question = question
             job.status = "waiting"
-            job.question = {
-                "kind": "api_key",
-                "prompt": "Paste your personal Nexus Mods API key. Get it from the bottom of "
-                          "nexusmods.com/settings/api-keys — it is stored in updater_config.json next to the updater.",
-                "secret": True,
-                "options": [],
-            }
-            return
-        for pattern, kind, prompt in QUESTION_PATTERNS:
-            if pattern.search(text):
-                job.status = "waiting"
-                job.question_lines = []
-                options: list[str] = []
-                if kind == "file_choice":
-                    # The engine prints the options before the "Number:" prompt.
-                    options = [ln.strip() for ln in job.question_lines if re.match(r"^\s*\d+\. ", ln)]
-                job.question = {"kind": kind, "prompt": prompt, "options": options,
-                                "raw": job.question_lines[-8:], "secret": False}
-                return
-        job.question_lines.append(text)
-        if job.status == "waiting":
-            job.question = {**(job.question or {}), "raw": job.question_lines[-8:]}
 
     def answer(self, value: str) -> None:
         job = self.job
@@ -507,19 +465,69 @@ class App:
         with job.lock:
             # A typed key never belongs in the log or on screen; the sink logs the answer's echo.
             job.question = None
-            job.question_lines = []
             job.status = "running"
             job.answers.queue.put(value)
 
     def cancel(self) -> None:
         job = self.job
         if job and job.status in ("running", "waiting"):
-            job.lines.append("! Stopped by you.")
-            job.status = "done"
-            # The engine runs in this app, so it is stopped by telling it there is no more input:
-            # a question it is waiting on ends, and it unwinds instead of being killed mid-copy.
+            # The engine runs in this app, so it can't be killed: it is stopped at its next print
+            # or question (see _Stopped), and the app stays busy until it has really ended.
+            job.stop_requested = True
+            job.status = "stopping"
+            job.question = None
             if job.answers:
                 job.answers.queue.put(None)
+
+    # ---------------- Mod Manager Download links ----------------
+    def take_link(self, url: str) -> None:
+        """Install one nxm:// link: as its own run, or alongside a run that is waiting for it."""
+        if not self.busy():
+            self.start("nxm", nxm_url=url)
+            return
+        threading.Thread(target=self._side_nxm, args=(url, self.job), daemon=True).start()
+
+    def _side_nxm(self, url: str, job: Job) -> None:
+        """A link clicked while a run is going (a free account's update waits for exactly these).
+
+        Its lines go into that run's log; the engine's install lock keeps two installs apart.
+        """
+        try:
+            engine = runpy.run_path(str(ENGINE), run_name="sdv_engine")
+            key = os.environ.get("NEXUS_API_KEY") or self.config().get("api_key", "")
+            mods_dir = Path(self.mods_dir() or "")
+            if not key or not mods_dir.is_dir():
+                raise RuntimeError("set up the API key and Mods folder first")
+            state = engine["load_json_file"](engine["STATE_PATH"], {})
+            with engine["InstallLock"](DATA_DIR / "updater.lock"):
+                engine["handle_nxm"](url, engine["NexusClient"](key), mods_dir, state)
+        except _Stopped:
+            pass
+        except BaseException as e:  # noqa: BLE001
+            job.lines.append(f"! Mod Manager Download failed: {e}")
+
+    def watch_inbox(self) -> None:
+        """Links (and "show the window") from a second launch arrive as files in NXM_INBOX."""
+        NXM_INBOX.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                for f in sorted(NXM_INBOX.iterdir()):
+                    if f.suffix == ".show":
+                        f.unlink(missing_ok=True)
+                        _bring_to_front()
+                        continue
+                    if f.suffix != ".link":
+                        continue
+                    if self.busy() and self.job.mode == "nxm":
+                        break   # one link run at a time; the next waits its turn
+                    url = f.read_text(encoding="utf-8").strip()
+                    f.unlink(missing_ok=True)
+                    if url:
+                        _bring_to_front()
+                        self.take_link(url)
+            except Exception as e:  # noqa: BLE001
+                say(f"inbox: {e}")
+            time.sleep(1)
 
     # ---------------- log + status ----------------
     def tail_log(self, n: int = 400) -> list[str]:
@@ -545,6 +553,8 @@ class App:
                 "started": job.started, "exit_code": job.exit_code,
                 "question": job.question, "summary": job.done_summary,
                 "updates": job.updates,
+                "progress": (job.sink.buf.rsplit("\r", 1)[-1].strip()
+                             if job.sink and job.status == "running" else ""),
                 "backup_root": job.backup_root, "lines": list(job.lines)[-1200:],
             },
             "last_log": self.tail_log(60) if not job else [],
@@ -572,7 +582,7 @@ class App:
         except OSError:
             previous = None
         cfg = self.config()
-        if previous and previous != cmd and "sdv_mod_updater" not in previous.lower() and "bridge.py" not in previous.lower():
+        if previous and previous != cmd and not any(x in previous.lower() for x in ("sdv_mod_updater", "sdvmodupdater", "bridge.py")):
             cfg["nxm_previous"] = previous
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\nxm") as k:
             winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:NXM Protocol")
@@ -728,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
                     if what == "nexus-keys":
                         webbrowser.open(target)
                     else:
-                        os.startfile(target)  # noqa: S606 (Windows)
+                        open_path(target)
                 return self._json({"ok": True})
             return self._json({"error": "not found"}, 404)
         except Exception as e:  # noqa: BLE001
@@ -755,10 +765,9 @@ def ensure_api_key() -> None:
     """The installed app has never asked for a Nexus key: copy one from the old script folder."""
     if CONFIG_PATH.exists() or os.environ.get("NEXUS_API_KEY"):
         return
-    if os.environ.get("SDV_DATA_DIR"):
+    if TEST_DATA_DIR:
         return  # pointed at a throwaway folder (the tests): never pull the real key in
-    for candidate in (Path.home() / ".abacusai-bot" / "session-home" / "sdv-app" / "python",
-                      Path.home() / "AppData" / "Roaming" / "SDV Mod Updater"):
+    for candidate in (Path.home() / "AppData" / "Roaming" / "SDV Mod Updater",):
         cfg = candidate / "updater_config.json"
         try:
             data = json.loads(cfg.read_text(encoding="utf-8"))
@@ -769,6 +778,35 @@ def ensure_api_key() -> None:
             CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
             print(f"Imported your saved Nexus API key from {cfg}")
             return
+
+
+def open_path(target: str) -> None:
+    """Open a folder in Explorer / Finder / the Linux file manager."""
+    if sys.platform == "win32":
+        os.startfile(target)  # noqa: S606
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+_WINDOW = None
+
+
+def _bring_to_front() -> None:
+    try:
+        if _WINDOW is not None:
+            _WINDOW.restore()
+            _WINDOW.show()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _drop_in_inbox(suffix: str, text: str = "") -> None:
+    NXM_INBOX.mkdir(parents=True, exist_ok=True)
+    name = f"{time.time_ns()}-{os.getpid()}{suffix}"
+    tmp = NXM_INBOX / (name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(NXM_INBOX / name)
 
 
 def free_port(preferred: int) -> int:
@@ -793,6 +831,7 @@ def _open_window(url: str, port: int) -> None:
     try:
         window = webview.create_window(APP_NAME, url, width=1120, height=820,
                                        min_size=(760, 560), text_select=True)
+        globals()["_WINDOW"] = window
         # pywebview has no on_closed event on the window; closing it ends webview.start().
         webview.start()          # blocks until the window is closed
     except Exception as e:  # noqa: BLE001
@@ -834,16 +873,19 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
     if "--nxm" in argv:
-        # Windows opened an nxm:// link. Hand it to the engine directly, as before.
-        url = argv[argv.index("--nxm") + 1] if argv.index("--nxm") + 1 < len(argv) else ""
-        subprocess.run([sys.executable, str(ENGINE), "--nxm", url, "--no-pause"], cwd=str(DATA_DIR))
-        return 0
+        # A "Mod Manager Download" click. The link goes into the inbox, and the app's window picks
+        # it up: the one already open, or the one this launch is about to open. (This used to start
+        # the exe again with --nxm, which started it again, and again.)
+        i = argv.index("--nxm")
+        url = argv[i + 1] if i + 1 < len(argv) else ""
+        if url:
+            _drop_in_inbox(".link", url)
     if already_running():
-        # Say it where the launch can be read back, then leave the first copy alone.
+        # Say it where the launch can be read back, and bring the open window forward.
         say(f"SDV Mod Updater {APP_VERSION} is already running - using that window.")
+        _drop_in_inbox(".show")
         return 0
     ensure_api_key()
-    _cache_load()
     port = 8765
     if "--port" in argv:
         port = int(argv[argv.index("--port") + 1])
@@ -857,6 +899,7 @@ def main(argv=None) -> int:
     say(_WHERE)
     say(f"SDV Mod Updater UI {APP_VERSION} - http://127.0.0.1:{port}/?{TOKEN_QUERY}={TOKEN}")
     say("The app opens in its own window. Close the window to stop it.")
+    threading.Thread(target=APP.watch_inbox, daemon=True).start()
     if "--browser" in argv:
         # Only when asked for by name (the tests use it). A normal launch never goes to the browser.
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
