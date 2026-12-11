@@ -94,8 +94,12 @@ def main(argv=None) -> int:
         log = root / "install.log"
         # /SP- and /NOCANCEL: a broken Setup must not sit waiting for a click we cannot give it.
         try:
+            # /CURRENTUSER: a per-user install, into the folder we name. Without it Setup runs the
+            # install per machine, ignores /DIR, and lands in the real %LOCALAPPDATA%\Programs -
+            # which would overwrite the user's own copy from a test.
             proc = subprocess.run([str(setup), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-                                   "/SP-", "/NOCANCEL", f"/DIR={target}", f"/LOG={log}"],
+                                   "/SP-", "/NOCANCEL", "/CURRENTUSER",
+                                   f"/DIR={target}", f"/LOG={log}"],
                                   capture_output=True, text=True, timeout=args.timeout)
         except subprocess.TimeoutExpired:
             check("the installer finishes", False, f"it was still running after {args.timeout:.0f}s")

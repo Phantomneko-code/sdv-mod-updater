@@ -733,7 +733,7 @@ def _open_window(url: str, port: int) -> None:
     try:
         window = webview.create_window(APP_NAME, url, width=1120, height=820,
                                        min_size=(760, 560), text_select=True)
-        window.on_closed += lambda: os._exit(0)   # closing the window quits the app
+        # pywebview has no on_closed event on the window; closing it ends webview.start().
         webview.start()          # blocks until the window is closed
     except Exception as e:  # noqa: BLE001
         print(f"Could not open the app window ({e}) - opening in your browser instead.")
@@ -767,10 +767,15 @@ def main(argv=None) -> int:
     say(f"SDV Mod Updater UI {APP_VERSION} - http://127.0.0.1:{port}/?{TOKEN_QUERY}={TOKEN}")
     say("The app opens in its own window. Close the window to stop it.")
     if "--browser" in argv:
+        # Only when asked for by name (the tests use it). A normal launch never goes to the browser.
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     else:
-        # Own window, not a browser tab: a native WebView2 window showing the same page.
-        threading.Thread(target=_open_window, args=(url, port), daemon=True).start()
+        # Its own window, always: a native WebView2 window showing the same page. This runs on the
+        # main thread because the window system wants it there; the server has its own thread and
+        # stays up until the window is closed.
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        _open_window(url, port)
+        return 0
     try:
         server.serve_forever()
     except KeyboardInterrupt:
