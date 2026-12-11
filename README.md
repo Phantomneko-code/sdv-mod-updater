@@ -6,7 +6,7 @@ Updates all your Stardew Valley mods from Nexus Mods (and GitHub) in one go, the
 or from the [latest GitHub release](https://github.com/Phantomneko-code/sdv-mod-updater/releases/latest) — same installer, no Nexus account needed to download it.
 
 ## Install
-1. Download **SDV Mod Updater Setup 1.1.5.exe** from either link above and run it.
+1. Download **SDV Mod Updater Setup 1.1.6.exe** from either link above and run it.
    - The installer isn't digitally signed yet, so Windows SmartScreen may show "Windows protected your PC". If you'd rather not run an unsigned .exe, use the Python version instead: it's one readable file, [`sdv_mod_updater.py`](sdv_mod_updater.py), and does exactly the same thing.
    - No admin rights and no Python needed.
 2. Close Stardew Valley, then open **Update Stardew Valley Mods** (desktop or Start menu).
@@ -85,7 +85,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, how the console-que
 what the two test passes check.
 
 ## Building the installer (for the author)
-**Releases are built by GitHub Actions.** Push a tag `v1.1.5` and the workflow puts `SDV Mod Updater Setup 1.1.5.exe` on a GitHub release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
+**Releases are built by GitHub Actions.** Push a tag `v1.1.6` and the workflow puts `SDV Mod Updater Setup 1.1.6.exe` on a GitHub release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
 
 To release a new version, bump it with `python app\tools\bump_version.py 1.1.3` (or `patch`, `minor`, `major`) — never by hand, it keeps `APP_VERSION`, the exe's version block, the installer and this README in step.
 

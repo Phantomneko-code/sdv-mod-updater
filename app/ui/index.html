@@ -203,6 +203,7 @@
       <button class="primary" id="btnUpdate">Check &amp; update</button>
       <button id="btnCheck">Check only</button>
       <button class="ghost" id="btnStop" hidden>Stop</button>
+      <button id="btnRunUpdate" hidden>Update now</button>
     </div>
     <div class="hint" id="preflight"></div>
 
@@ -448,12 +449,19 @@ function renderQuestion(job) {
 
 function renderSummary(job) {
   const slot = $("#summarySlot");
+  // A check-only run that found updates leaves an Update button, so checking does not mean
+  // pressing twice. It goes away as soon as anything else runs.
+  const foundUpdates = job && job.status === "done" && job.mode === "check" && job.updates > 0;
+  $("#btnRunUpdate").hidden = !foundUpdates;
   if (!job || job.status !== "done" || !job.summary) { slot.innerHTML = ""; return; }
   const s = job.summary;
+  const found = foundUpdates
+    ? `<div style="align-self:center">${job.updates} update${job.updates === 1 ? "" : "s"} ready</div>` : "";
   slot.innerHTML = `
     <div class="summary">
       <div><b style="color:var(--purple)">${s.updated}</b>updated</div>
       <div><b style="color:${s.failed ? "var(--bad)" : "var(--muted)"}">${s.failed}</b>failed</div>
+      ${found}
       ${job.backup_root ? `<div style="align-self:center"><button class="small ghost" onclick="openThing('backups')">Open backup folder</button></div>` : ""}
     </div>`;
 }
@@ -517,6 +525,7 @@ async function run(mode) {
       force: $("#optForce").checked,
     });
     $("#summarySlot").innerHTML = "";
+    $("#btnRunUpdate").hidden = true;
     $("#log").scrollTop = 0;
     refresh();
   } catch (e) { toast(e.message, true); }
@@ -531,6 +540,7 @@ function openThing(what) { api("/api/open", { what }).catch(e => toast(e.message
 
 $("#btnUpdate").onclick = () => run("update");
 $("#btnCheck").onclick = () => run("check");
+$("#btnRunUpdate").onclick = () => run("update");
 $("#btnStop").onclick = async () => {
   if (confirm("Stop the updater now? Mods already installed stay installed.")) {
     await api("/api/cancel", {}); refresh();

@@ -117,14 +117,17 @@ if _path:
     sys.stderr.write = _tap
     sys.__stderr__.write = _tap
     _getpass = __import__('getpass')
-    _raw = _getpass.getpass
     def _getpass_tapped(prompt='Password: ', stream=None):
+        # Ask on stdin, not on the console: with the console hidden there is no console to read,
+        # and Windows' getpass reads the keyboard directly - it would sit there for ever.
         try:
             with open(_path, 'a', encoding='utf-8') as fh:
                 fh.write(str(prompt))
         except OSError:
             pass
-        return _raw(prompt, sys.__stdout__)
+        sys.stdout.write(str(prompt))
+        sys.stdout.flush()
+        return sys.stdin.readline().rstrip('\r\n')
     _getpass.getpass = _getpass_tapped
     sys.argv = sys.argv[1:]
     _main = sys.argv[0]
@@ -168,6 +171,7 @@ class Job:
         self.exit_code = None
         self.lines: deque = deque(maxlen=4000)
         self.done_summary = None    # parsed "Updated N, failed M"
+        self.updates = 0            # parsed "N mod(s) have updates"
         self.new_mods = 0
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
@@ -277,11 +281,12 @@ class App:
             env["PYTHONPATH"] = str(BUNDLE)
             env["SDV_DATA_DIR"] = str(DATA_DIR)
         try:
-            # The engine gets a real console window of its own: getpass writes its questions there
-            # (it never uses Python's stdout), and the screen reader below reads them back.
+            # No console window: the engine runs hidden. Its questions are still caught, because
+            # STARTUP_TAP copies every getpass prompt into the tap file, and answers come back down
+            # its stdin - which works with no console, since getpass then reads plain stdin.
             flags = 0
             if sys.platform == "win32":
-                flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             job.proc = subprocess.Popen(
                 job.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, cwd=str(DATA_DIR), env=env,
@@ -406,6 +411,9 @@ class App:
         m = re.search(r"^Old versions backed up in: (.+)$", text)
         if m:
             job.backup_root = m.group(1)
+        m = re.search(r"^(\d+) mod\(s\) have updates:", text)
+        if m:
+            job.updates = int(m.group(1))
         m = re.search(r"^Found (\d+) mods", text)
         if m:
             job.new_mods = int(m.group(1))
@@ -485,6 +493,7 @@ class App:
                 "id": job.id, "mode": job.mode, "status": job.status,
                 "started": job.started, "exit_code": job.exit_code,
                 "question": job.question, "summary": job.done_summary,
+                "updates": job.updates,
                 "backup_root": job.backup_root, "lines": list(job.lines)[-1200:],
             },
             "last_log": self.tail_log(60) if not job else [],

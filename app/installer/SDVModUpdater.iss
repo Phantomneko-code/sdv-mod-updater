@@ -5,7 +5,7 @@
 ; build_installer.bat passes the version in (/DAppVersion=...). The default below is only for a
 ; manual compile; tools/bump_version.py keeps it in step with launcher.py.
 #ifndef AppVersion
-  #define AppVersion "1.1.5"
+  #define AppVersion "1.1.6"
 #endif
 #define EngineVersion "1.2.1"
 #define AppExe "SDVModUpdater.exe"
