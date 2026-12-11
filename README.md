@@ -36,9 +36,17 @@ Open **Updater log and settings folder** from the Start menu and send `updater_l
 ---
 
 ## Running the Python script directly
-If you have Python 3.8+, you can skip the installer: put `sdv_mod_updater.py` and `Update Mods.bat` in a folder and double-click `Update Mods.bat`. Settings and the log then live next to the script.
+If you have Python 3.8+, you can skip the installer entirely. Put `sdv_mod_updater.py` in a folder and run it:
 
-Options (add after the command, e.g. `Update Mods.bat --check`):
+```
+python sdv_mod_updater.py            # asks before it changes anything
+python sdv_mod_updater.py --check    # only list what is outdated
+```
+
+Settings and the log then live next to the script. This is the original updater by Chloe Fons, and it does
+exactly what the app does — the app is a window around this same file.
+
+Options (add after the command, e.g. `python sdv_mod_updater.py --check`):
 
 | Option | What it does |
 |---|---|
@@ -57,16 +65,16 @@ Options (add after the command, e.g. `Update Mods.bat --check`):
 console, with a one-click build and two test passes. It is plain Python plus one HTML file — no framework.
 
 ```
-app\bridge.py          local server: runs the engine, relays its output, turns its console
-                       questions (API key, multi-file mods, Vortex) into prompts in the window
+app\bridge.py          local server: runs the engine in a thread, turns its output into the log and
+                       its questions (API key, multi-file mods, Vortex) into prompts in the window
 app\ui\index.html      the whole UI in one file
 app\launcher.py        entry point of the built exe; the only copy of the app's version
 app\tools\             version bumping and the two test passes
 app\installer\         Inno Setup script and icon
 ```
 
-The engine is `sdv_mod_updater.py` at the repo root: the app runs that one file from source and packs it
-into the exe, so there is only ever one copy.
+The engine is `sdv_mod_updater.py` at the repo root: the app runs that one file, and packs it into the exe,
+so there is only ever one copy. The app needs no Python on the machine it is installed on.
 
 Run it from source:
 
@@ -76,18 +84,55 @@ cd app
 python bridge.py                 # own window;  --browser opens it in your browser instead
 ```
 
-Build a release by pushing a tag - `git tag v1.1.2 && git push origin v1.1.2`. GitHub builds the exe, tests
+Build a release by pushing a tag - `git tag v1.1.9 && git push origin v1.1.9`. GitHub builds the exe, tests
 it, builds the installer, installs it into a throwaway folder, tests that, and attaches the Setup exe to a
 release. A failing test stops it before anything is published. To build by hand, see
 [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, how the console-question bridge works, and
-what the two test passes check.
+Only one copy of the app runs at a time: a second launch says "already running" in `launch.log` and leaves
+the first window alone.
+
+Checks are cached. The engine asks Nexus twice per mod, and the answers stay good for a while, so the app
+keeps them in `nexus_cache.json` (30 minutes) and hands them to the engine through a small hook in
+`app/bridge.py`. A second check is seconds instead of minutes. `sdv_mod_updater.py` is not modified for
+this. Delete `nexus_cache.json` to force fresh answers.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, how the engine's questions reach the window,
+and what the two test passes check.
 
 ## Building the installer (for the author)
-**Releases are built by GitHub Actions.** Push a tag `v1.1.7` and the workflow puts `SDV Mod Updater Setup 1.1.8.exe` on a GitHub release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
+**Releases are built by GitHub Actions.** Push a tag `v1.1.8` and the workflow puts `SDV Mod Updater Setup 1.1.8.exe` on a GitHub release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
 
-To release a new version, bump it with `python app\tools\bump_version.py 1.1.3` (or `patch`, `minor`, `major`) — never by hand, it keeps `APP_VERSION`, the exe's version block, the installer and this README in step.
+To release a new version, bump it with `python app\tools\bump_version.py 1.1.9` (or `patch`, `minor`, `major`) — never by hand, it keeps `APP_VERSION`, the exe's version block, the installer and this README in step.
+
+**Running the Setup exe over an existing install updates it in place.** Same folder, same shortcuts, and
+your API key, Mods folder and settings are left alone. It can run with the app open: it closes it for the
+file swap and starts it again.
+
+## Picking this up
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first — it has the architecture, the two test passes and the build.
+Then these four things, because each of them cost real time to find:
+
+1. **The engine runs inside the app.** Do not "fix" it by launching it as a child process. A windowed exe
+   re-launched as `python` opens a second, blank window and returns no output, which silently breaks the
+   Update button. `App._run` in `app/bridge.py` explains it where it happens.
+2. **`sdv_mod_updater.py` is never edited.** It is Chloe Fons' file (MIT) and is kept as upstream ships it,
+   so it can be updated. Everything the app needs is added around it — the answer cache and the question
+   handling both live in `bridge.py`.
+3. **`--windowed` and `/CURRENTUSER` are load-bearing.** Without the first there is a console window; without
+   the second the installer tests install into your real `%LOCALAPPDATA%\Programs`.
+4. **Versions come from `app/tools/bump_version.py`, never by hand.** It rewrites `launcher.py`,
+   `version_info.txt`, the installer and this README together, and CI refuses a tag that disagrees with it.
+
+Where it stands: 1.1.8 is released and green, the installer upgrades an existing install in place, and the
+only thing not yet tried by a person is the **Update now** button actually installing an update. Everything
+before it has been run against a real 328-mod folder.
+
+## Credits
+
+The updater itself is [`sdv_mod_updater.py`](sdv_mod_updater.py) by **Chloe Fons** — the mod that has been
+on Nexus since the start. This repository is the desktop app around it.
 
 ## License
 MIT. See [LICENSE](LICENSE).

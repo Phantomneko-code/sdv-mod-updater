@@ -40,8 +40,6 @@ python bridge.py --browser       # same page in your normal browser (handy for d
 python bridge.py --port 8811     # a different port
 ```
 
-or double-click `app/Start SDV Mod Updater.bat`, which does the same thing.
-
 Run it **from `app/`**. The bridge finds `ui/index.html` there and `sdv_mod_updater.py` one level up; the
 installed exe has both packed inside itself.
 
@@ -68,25 +66,57 @@ those** — they hold your Nexus API key.
 `{"ok": true}`. The token is written to `launch.log` for this launch only, which is how the tests reach
 the API. Keep it that way: a browser or any other program on the machine must not be able to drive the app.
 
-### The hard part: the engine's console questions
+### How the engine runs: in the app, not beside it
 
 The engine is a console script. It asks things like "paste your Nexus API key", "this mod has several
-main files, which one?", "Vortex is running — continue?". Under the app there is no console to type into.
+main files, which one?", "Vortex is running — continue?" — and under the app there is no console.
 
-The bridge handles this by starting the engine through a tiny interpreter-level shim that patches
-`sys.stderr.write`, `sys.__stderr__.write` and `getpass.getpass`, appending any prompt text to a temp
-file. The bridge polls that file and raises the question in the UI; the answer goes back to the engine's
-stdin. Screen scraping was tried first and does not work here — the engine's prompt never reaches stdout.
+`App._run` runs the engine **in a thread of the app itself**, with `runpy`. Nothing is spawned. That is
+deliberate, and it is the thing to keep: an earlier version re-launched the app's own exe as "python",
+which (being a windowed GUI exe) opened a second, blank app window and produced no usable stdout — so the
+engine's "N mod(s) have updates" never reached the page and the *Update now* button never appeared.
 
-If you touch that code path, test it with a mod that triggers a question, not just with `--check`.
+While the run is going, `bridge.py` swaps three things for the duration:
+
+| What | Swapped for | Why |
+|---|---|---|
+| `sys.stdout`, `sys.stderr` | `_Sink` | every write becomes a log line as it is written |
+| `sys.__stdout__` | the same `_Sink` | the engine builds its own tee around `sys.__stdout__` at start, so anything left there bypasses the log entirely |
+| `sys.stdin`, `getpass.getpass` | `_Answers` | the engine's questions become prompts in the window; the answer comes back from the page |
+
+`_Answers` is a small queue: `getpass` raises the question in the UI and waits for the answer, and
+`readline()` (what `input()` uses) reads the same queue. Stop puts `None` in it, which ends the question
+with end-of-input so the engine unwinds instead of being killed mid-copy.
+
+If you touch that code path, test it with a mod that triggers a question, not just with `--check`. The API
+key prompt is the easiest: delete `updater_config.json` (keep a copy of the key) and run a check.
+
+### The answer cache
+
+A check asks Nexus twice per mod, so a 300-mod folder is minutes of waiting. `bridge.py` keeps the answers
+in `nexus_cache.json` next to the settings for 30 minutes and hands them to the engine through
+`CACHE_HOOK` — a short piece of code run in the engine's own interpreter before the engine starts, which
+patches `urllib.request.urlopen` for `api.nexusmods.com` only. Measured on a real 328-mod folder: 179 s
+cold, 1.2 s warm.
+
+`sdv_mod_updater.py` is **not** modified for this, and that is the point: the cache lives entirely in the
+app, so the engine stays the author's file. If a user reports stale answers, the cache file is the thing to
+delete, and the TTL is `NEXUS_CACHE_TTL` at the top of `bridge.py`.
+
+### One copy at a time
+
+`already_running()` takes a lock on `app.lock` in the settings folder for the life of the process. A
+second launch writes "already running" to `launch.log` and exits, instead of starting a second app on
+another port — which used to be how a check "went nowhere". Windows drops the lock when the process ends,
+however it ends, so a crashed copy never locks the app out.
 
 ## Test it
 
 Two passes, and the build runs both:
 
 ```
-python app\tools\smoke_test.py app\dist\SDVModUpdater.exe --expect-version 1.1.1
-python app\tools\install_test.py "app\dist\SDV Mod Updater Setup 1.1.1.exe" --expect-version 1.1.1
+python app\tools\smoke_test.py app\dist\SDVModUpdater.exe --expect-version 1.1.8
+python app\tools\install_test.py "app\dist\SDV Mod Updater Setup 1.1.8.exe" --expect-version 1.1.8
 ```
 
 - **`smoke_test.py`** starts the exe, waits for it to answer, checks the version it reports (catching a
@@ -103,15 +133,19 @@ check to one of them — a test that only restates the implementation is worse t
 
 Things worth knowing when writing tests here:
 
-- The app binds `127.0.0.1` on port 8765 by default. If something is already there (an old copy, a
-  leftover from a crashed run), a new instance quietly takes another port and you end up testing the old
-  process. The tests pick a free port themselves for exactly this reason.
-- A frozen exe leaves a child process holding the server; both tests `taskkill` the app by name in cleanup.
+- The app binds `127.0.0.1` on port 8765 by default, and takes a free port if it is busy. The tests pick
+  a free port themselves so they never talk to a copy you have open.
+- Only one copy runs at a time (`app.lock`), so close the app you are testing by hand before the tests run
+  — otherwise the test's copy exits with "already running" and every check fails.
+- `install_test.py` passes `/CURRENTUSER` to the Setup exe. Without it Inno Setup installs per machine,
+  ignores `/DIR` and puts the app in your real `%LOCALAPPDATA%\Programs` — it did that once and it is not a
+  mistake worth repeating. The test also uses a throwaway settings folder (`--smoke-data-dir`) so it never
+  reads your Nexus key; pass it whenever you run the test by hand on your own machine.
 - The installed app keeps settings in `%LOCALAPPDATA%`, so a test install can inherit a real Nexus key.
 
 ## Build a release
 
-**Releases are built by the GitHub workflow**, not on your PC: push a tag `v1.1.2` and
+**Releases are built by the GitHub workflow**, not on your PC: push a tag `v1.1.9` and
 `.github/workflows/build.yml` builds the exe, tests it, builds the installer, installs it into a throwaway
 folder, tests that, and attaches the Setup exe to a release. It refuses a tag that does not match
 `APP_VERSION`, and a failing test stops it before anything is published. Close a running copy of the app first.
@@ -119,20 +153,29 @@ folder, tests that, and attaches the Setup exe to a release. It refuses a tag th
 To build by hand, from `app/`:
 
 ```
-python tools\bump_version.py 1.1.2      # or: patch | minor | major
+python tools\bump_version.py 1.1.9      # or: patch | minor | major
 python -m pip install pyinstaller pywebview
-python -m PyInstaller --noconfirm --clean --onefile --console --name SDVModUpdater ^
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name SDVModUpdater ^
     --icon installer\app.ico --version-file version_info.txt ^
     --add-data "ui;ui" --add-data "..\sdv_mod_updater.py;." ^
     --hidden-import webview --hidden-import webview.platforms.edgechromium ^
     --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
     --distpath dist --workpath build --specpath build launcher.py
-python tools\smoke_test.py dist\SDVModUpdater.exe --expect-version 1.1.2
-"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.2 installer\SDVModUpdater.iss
-python tools\install_test.py "dist\SDV Mod Updater Setup 1.1.2.exe" --expect-version 1.1.2
+python tools\smoke_test.py dist\SDVModUpdater.exe --expect-version 1.1.9
+"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.9 installer\SDVModUpdater.iss
+python tools\install_test.py "dist\SDV Mod Updater Setup 1.1.9.exe" --expect-version 1.1.9
 ```
 
 Any failure means nothing in `dist\` is fit to ship.
+
+`--windowed` is not a style choice: a console build shows a black window while the app runs, and the app
+is a window, not a terminal. It keeps `launch.log` instead. Because there is no console, nothing the app
+prints can be seen — `say()` in `bridge.py` writes both to the console (when there is one) and to
+`launch.log`, so start-up lines and the per-launch URL are always readable there.
+
+PyInstaller must run **after** `bump_version.py` (the exe's version block is read at build time) and the
+Inno Setup compile must run after PyInstaller (it packages `dist\SDVModUpdater.exe`). Skipping one is how
+you end up with a Setup exe from the previous version — the install test's `--expect-version` catches it.
 
 **Never edit a version number by hand.** `tools/bump_version.py` writes `APP_VERSION` in `app/launcher.py` and
 keeps `app/version_info.txt`, `app/installer/SDVModUpdater.iss` and the filename in `README.md` in step. If they
@@ -142,6 +185,9 @@ drift, the exe reports one version and the installer another, and the build's ow
 
 - **Python**: standard library only. `app/bridge.py` must run with nothing installed; `pywebview` is the one
   dependency, and only the window needs it. Type hints where they help, `from __future__ import annotations`.
+- **Never edit `sdv_mod_updater.py`.** It is the original updater by Chloe Fons (MIT), kept unmodified so
+  it can be updated from upstream. Anything the app needs goes in `bridge.py` — that is how the answer
+  cache and the question handling are done.
 - **UI**: one self-contained `index.html` — no CDN, no framework, no external fonts. The palette is red,
   purple and black (`--red`, `--purple` at the top of the file); keep new UI on it.
 - **Never** log, print or commit the API key. Config files are per-machine, not in the repo.
