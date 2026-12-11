@@ -68,9 +68,12 @@ def _version() -> str:
 APP_VERSION = _version()
 
 # Settings, log and backups live in one place per machine:
-#   installed .exe -> %LOCALAPPDATA%\SDV Mod Updater
-#   script/bat     -> next to bridge.py
-DATA_DIR = (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SDV Mod Updater") if FROZEN else HERE
+#   SDV_DATA_DIR set -> that folder (the tests point the app at a throwaway one)
+#   installed .exe   -> %LOCALAPPDATA%\SDV Mod Updater
+#   script/bat       -> next to bridge.py
+DATA_DIR = (Path(os.environ["SDV_DATA_DIR"]) if os.environ.get("SDV_DATA_DIR")
+            else (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SDV Mod Updater") if FROZEN
+            else HERE)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_PATH = DATA_DIR / "updater_config.json"
 STATE_PATH = DATA_DIR / "updater_state.json"
@@ -636,6 +639,8 @@ def ensure_api_key() -> None:
     """The installed app has never asked for a Nexus key: copy one from the old script folder."""
     if CONFIG_PATH.exists() or os.environ.get("NEXUS_API_KEY"):
         return
+    if os.environ.get("SDV_DATA_DIR"):
+        return  # pointed at a throwaway folder (the tests): never pull the real key in
     for candidate in (Path.home() / ".abacusai-bot" / "session-home" / "sdv-app" / "python",
                       Path.home() / "AppData" / "Roaming" / "SDV Mod Updater"):
         cfg = candidate / "updater_config.json"

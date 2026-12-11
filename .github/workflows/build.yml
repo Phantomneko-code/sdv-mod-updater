@@ -65,10 +65,13 @@ jobs:
           --distpath dist --workpath build --specpath build
           launcher.py
 
+      # A throwaway settings folder: the runner has no Nexus key and no game, so the test must not
+      # reach for the real one, and the engine-run step is honestly reported as skipped.
       - name: Test the exe (starts, answers, runs the engine)
         run: >
           python tools\smoke_test.py dist\SDVModUpdater.exe
           --expect-version ${{ steps.version.outputs.version }}
+          --data-dir "${{ runner.temp }}\sdv-smoke-data"
 
       - name: Build the installer
         run: >
@@ -82,6 +85,7 @@ jobs:
           python tools\install_test.py
           "dist\SDV Mod Updater Setup ${{ steps.version.outputs.version }}.exe"
           --expect-version ${{ steps.version.outputs.version }}
+          --smoke-data-dir "${{ runner.temp }}\sdv-install-smoke-data"
 
       - name: Upload what was built
         if: always()

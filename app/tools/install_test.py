@@ -71,6 +71,8 @@ def main(argv=None) -> int:
     ap.add_argument("--app-name", default="SDV Mod Updater")
     ap.add_argument("--exe-name", default="SDVModUpdater.exe")
     ap.add_argument("--timeout", type=float, default=180.0, help="how long the installer may take")
+    ap.add_argument("--smoke-data-dir", default="",
+                    help="give the installed copy a throwaway settings folder (a CI machine, not yours)")
     args = ap.parse_args(argv)
 
     setup = Path(args.setup) if args.setup else None
@@ -144,9 +146,11 @@ def main(argv=None) -> int:
               bool(name) and Path(name).name.lower() == args.exe_name.lower(), name or "(no shortcut)")
 
         print("  ....  starting the installed copy", flush=True)
-        smoke = subprocess.run([sys.executable, str(HERE / "smoke_test.py"), str(installed),
-                                "--expect-version", args.expect_version or product],
-                               capture_output=True, text=True, timeout=args.timeout)
+        smoke_cmd = [sys.executable, str(HERE / "smoke_test.py"), str(installed),
+                     "--expect-version", args.expect_version or product]
+        if args.smoke_data_dir:
+            smoke_cmd += ["--data-dir", args.smoke_data_dir]
+        smoke = subprocess.run(smoke_cmd, capture_output=True, text=True, timeout=args.timeout)
         for line in smoke.stdout.strip().splitlines():
             print("   " + line, flush=True)
         check("the installed copy starts, answers and runs the engine", smoke.returncode == 0,

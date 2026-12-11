@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -78,6 +79,9 @@ def main(argv=None) -> int:
                     help="how long a real 'check' run may take (it reads every mod)")
     ap.add_argument("--engine", choices=("run", "start", "skip"), default="start",
                     help="run: wait for a full check to finish; start: only prove the engine launches; skip: not at all")
+    ap.add_argument("--data-dir", default="",
+                    help="start the app on this settings folder instead of the real one (a throwaway one, "
+                         "so a CI machine never needs your Nexus key)")
     ap.add_argument("--skip-engine", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
@@ -89,10 +93,15 @@ def main(argv=None) -> int:
     log = Path(tempfile.gettempdir()) / f"sdv-smoke-{port}.log"
     print(f"Testing {exe.name} on port {port} (its output goes to {log})", flush=True)
 
+    env = dict(os.environ)
+    if args.data_dir:
+        env["SDV_DATA_DIR"] = str(Path(args.data_dir).resolve())
+        print(f"Using the settings folder {env['SDV_DATA_DIR']}", flush=True)
+
     with log.open("w", encoding="utf-8", errors="replace") as out:
         try:
             proc = subprocess.Popen([str(exe), "--no-open", "--browser", "--port", str(port)],
-                                    stdout=out, stderr=subprocess.STDOUT, cwd=str(exe.parent))
+                                    stdout=out, stderr=subprocess.STDOUT, cwd=str(exe.parent), env=env)
         except OSError as e:
             raise SystemExit(f"FAIL the exe will not start: {e}")
         try:
@@ -126,8 +135,13 @@ def main(argv=None) -> int:
             engine_mode = "skip" if args.skip_engine else args.engine
             if engine_mode == "skip":
                 print("  SKIP  the engine run (--skip-engine)", flush=True)
+            elif not state.get("has_key") and not state.get("mods_dir"):
+                print("  SKIP  the engine run (no Nexus API key and no Mods folder here - "
+                      "a CI machine has neither)", flush=True)
             elif not state.get("has_key"):
                 print("  SKIP  the engine run (no Nexus API key saved yet)", flush=True)
+            elif not state.get("mods_dir"):
+                print("  SKIP  the engine run (no Mods folder found)", flush=True)
             else:
                 print("  ....  starting a real check of your mods", flush=True)
                 req = urllib.request.Request(base + "/api/run", data=json.dumps({"mode": "check"}).encode(),
