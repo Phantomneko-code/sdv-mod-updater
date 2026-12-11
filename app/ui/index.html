@@ -201,6 +201,7 @@
     </div>
     <div class="grow"></div>
     <div id="statusPill" class="pill quiet"><span class="dot"></span><span id="statusText">Starting</span></div>
+    <button class="small ghost" id="btnQuit" hidden title="Closing this tab leaves the updater running; this ends it">Quit</button>
   </header>
 
   <!-- Run -->
@@ -280,7 +281,7 @@
 
     <!-- About / state -->
     <section class="card" aria-labelledby="aboutHead">
-      <h2 id="aboutHead">This PC</h2>
+      <h2 id="aboutHead">This computer</h2>
       <p class="lede">What the updater will work with.</p>
       <dl class="kv" id="infoKv"></dl>
 
@@ -499,8 +500,15 @@ function renderInfo(snap) {
     ["Mod Manager Download", cfg.nxm_registered ? "handled by this app" : "not taken over"],
   ];
   $("#infoKv").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
-  $("#nxmStatus").textContent = cfg.nxm_registered
-    ? "This app currently opens nxm:// links. Vortex's own button won't reach Vortex while it does."
+  const mac = snap.platform === "darwin";
+  $("#btnQuit").hidden = snap.windowed !== false;   // only in the browser, where there's no window to close
+  // macOS can't hand Mod Manager Download links to this app yet: offer the Downloads folder only.
+  $("#btnNxmOn").hidden = $("#btnNxmOff").hidden = mac;
+  $("#freeMode").querySelector('option[value="nxm"]').disabled = mac;
+  $("#nxmStatus").textContent = mac
+    ? "On macOS, save downloads to your Downloads folder — Mod Manager Download links aren't supported yet."
+    : cfg.nxm_registered
+    ? "This app currently opens nxm:// links." + (snap.platform === "win32" ? " Vortex's own button won't reach Vortex while it does." : "")
     : "Not taken over — nxm:// links go wherever they did before.";
   $("#nxmHint").textContent = snap.settings.free_mode === "nxm"
     ? "Click “Mod Manager Download” on Nexus and the mod installs itself."
@@ -593,6 +601,12 @@ $("#btnNxmOn").onclick = async () => {
 $("#btnNxmOff").onclick = async () => {
   try { await api("/api/nxm", { on: false }); toast("Restored."); refresh(); }
   catch (e) { toast(e.message, true); }
+};
+$("#btnQuit").onclick = async () => {
+  try {
+    await api("/api/quit", {});
+    document.body.innerHTML = '<p style="padding:40px;font:16px var(--sans)">SDV Mod Updater has closed. You can close this tab.</p>';
+  } catch (e) { toast(e.message, true); }
 };
 $("#btnOpenFolder").onclick = () => openThing("folder");
 $("#btnOpenLogs").onclick = () => openThing("logs");

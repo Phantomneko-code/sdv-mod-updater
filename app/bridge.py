@@ -73,12 +73,23 @@ def _version() -> str:
 
 APP_VERSION = _version()
 
+def _app_data_dir() -> Path:
+    """The system's usual place for an installed app's own files."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "SDV Mod Updater"
+
+
 # Settings, log and backups live in one place per machine:
 #   SDV_DATA_DIR set -> that folder (the tests point the app at a throwaway one)
-#   installed .exe   -> %LOCALAPPDATA%\SDV Mod Updater
+#   installed app    -> _app_data_dir() (%LOCALAPPDATA%, ~/Library/Application Support, ~/.local/share)
 #   script/bat       -> next to bridge.py
 DATA_DIR = (Path(os.environ["SDV_DATA_DIR"]) if os.environ.get("SDV_DATA_DIR")
-            else (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SDV Mod Updater") if FROZEN
+            else _app_data_dir() if FROZEN
             else HERE)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 # The tests point the app at a throwaway folder; remember that before the line below sets it always.
@@ -544,6 +555,8 @@ class App:
             "engine_version": self._engine_version(),
             "ui_ok": (UI_DIR / "index.html").is_file(),
             "python": sys.version.split()[0],
+            "platform": sys.platform,
+            "windowed": _WINDOW is not None,
             "settings": self.settings(),
             "config": {k: v for k, v in self.config().items() if k != "api_key"},
             "has_key": self.has_key(),
@@ -570,9 +583,12 @@ class App:
 
     # ---------------- installs ----------------
     def install_nxm(self) -> str:
-        """Make the app's engine the nxm:// handler (needs --nxm to point at this bridge)."""
+        """Make this app the nxm:// handler, so Mod Manager Download buttons send links here."""
+        if sys.platform == "darwin":
+            raise RuntimeError("Mod Manager Download links aren't supported on macOS yet - "
+                               "use the Downloads folder instead.")
         if sys.platform != "win32":
-            raise RuntimeError("Mod Manager Download links only work on Windows.")
+            return self._linux_install_nxm()
         cmd = (f'"{sys.executable}" --nxm "%1"' if FROZEN
                else f'"{sys.executable}" "{Path(__file__).resolve()}" --nxm "%1"')
         import winreg  # type: ignore
@@ -594,6 +610,10 @@ class App:
         return previous or ""
 
     def uninstall_nxm(self) -> str:
+        if sys.platform == "darwin":
+            return ""
+        if sys.platform != "win32":
+            return self._linux_uninstall_nxm()
         import winreg  # type: ignore
         cfg = self.config()
         previous = cfg.pop("nxm_previous", None)
@@ -611,6 +631,72 @@ class App:
             cfg["nxm_registered"] = False
             self.write_config(cfg)
         return previous or ""
+
+    # Linux: a hidden .desktop file that opens nxm:// links, made the default with xdg-mime.
+    def _linux_install_nxm(self) -> str:
+        if not shutil.which("xdg-mime"):
+            raise RuntimeError("xdg-mime isn't installed (it comes with xdg-utils), so links can't be "
+                               "registered. Use the Downloads folder instead.")
+        previous = _xdg_mime("query", "default", NXM_MIME)
+        cfg = self.config()
+        if previous and previous != NXM_DESKTOP_ID:
+            cfg["nxm_previous"] = previous
+        exec_line = " ".join(_desktop_quote(p) for p in _launch_command()) + " --nxm %u"
+        NXM_DESKTOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        NXM_DESKTOP_FILE.write_text(
+            "[Desktop Entry]\nType=Application\nName=SDV Mod Updater (Mod Manager Download)\n"
+            f"Exec={exec_line}\nMimeType={NXM_MIME};\nNoDisplay=true\nTerminal=false\n",
+            encoding="utf-8")
+        _xdg_mime("default", NXM_DESKTOP_ID, NXM_MIME)
+        if shutil.which("update-desktop-database"):
+            subprocess.run(["update-desktop-database", str(NXM_DESKTOP_FILE.parent)],
+                           capture_output=True, timeout=30)
+        cfg["nxm_registered"] = True
+        self.write_config(cfg)
+        return previous or ""
+
+    def _linux_uninstall_nxm(self) -> str:
+        cfg = self.config()
+        previous = cfg.pop("nxm_previous", None)
+        try:
+            if previous and shutil.which("xdg-mime"):
+                _xdg_mime("default", previous, NXM_MIME)
+            NXM_DESKTOP_FILE.unlink(missing_ok=True)
+        finally:
+            cfg["nxm_registered"] = False
+            self.write_config(cfg)
+        return previous or ""
+
+
+NXM_MIME = "x-scheme-handler/nxm"
+NXM_DESKTOP_ID = "sdv-mod-updater-nxm.desktop"
+NXM_DESKTOP_FILE = (Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+                    / "applications" / NXM_DESKTOP_ID)
+
+
+def _xdg_mime(*args: str) -> str:
+    try:
+        return subprocess.run(["xdg-mime", *args], capture_output=True, text=True,
+                              timeout=15).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _launch_command() -> list[str]:
+    """How to start this app again: the AppImage file, the frozen app, or python + this script."""
+    if os.environ.get("APPIMAGE"):           # inside an AppImage sys.executable is a temporary path
+        return [os.environ["APPIMAGE"]]
+    if FROZEN:
+        return [sys.executable]
+    return [sys.executable, str(Path(__file__).resolve().with_name("launcher.py"))]
+
+
+def _desktop_quote(arg: str) -> str:
+    """Quote one argument for a .desktop Exec line (freedesktop rules)."""
+    arg = arg.replace("%", "%%")          # a literal % must be doubled in Exec
+    if not re.search(r'[\s"\'\\$`<>|&;()*?#~]', arg):
+        return arg
+    return '"' + re.sub(r'(["`$\\])', r"\\\1", arg) + '"'
 
 
 APP = App()
@@ -695,6 +781,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True})
             if path == "/api/cancel":
                 APP.cancel()
+                return self._json({"ok": True})
+            if path == "/api/quit":
+                # In the browser there is no window to close: this is how the app is ended.
+                if APP.busy():
+                    raise RuntimeError("Stop the run first, then quit.")
+                threading.Timer(0.3, lambda: os._exit(0)).start()
                 return self._json({"ok": True})
             if path == "/api/settings":
                 return self._json({"ok": True, "settings": APP.save_settings(body)})
@@ -790,6 +882,7 @@ def open_path(target: str) -> None:
 
 
 _WINDOW = None
+_BROWSER_URL = None   # set when the app runs in the browser instead of its own window
 
 
 def _bring_to_front() -> None:
@@ -797,6 +890,8 @@ def _bring_to_front() -> None:
         if _WINDOW is not None:
             _WINDOW.restore()
             _WINDOW.show()
+        elif _BROWSER_URL:
+            webbrowser.open(_BROWSER_URL)   # the tab may have been closed: open the page again
     except Exception:  # noqa: BLE001
         pass
 
@@ -825,8 +920,8 @@ def _open_window(url: str, port: int) -> None:
     try:
         import webview  # pywebview: WebView2 on Windows
     except ImportError:
-        print("pywebview is not installed - opening in your browser instead.")
-        webbrowser.open(url)
+        say("pywebview is not installed - opening in your browser instead.")
+        _browser_forever(url)
         return
     try:
         window = webview.create_window(APP_NAME, url, width=1120, height=820,
@@ -835,13 +930,18 @@ def _open_window(url: str, port: int) -> None:
         # pywebview has no on_closed event on the window; closing it ends webview.start().
         webview.start()          # blocks until the window is closed
     except Exception as e:  # noqa: BLE001
-        print(f"Could not open the app window ({e}) - opening in your browser instead.")
-        webbrowser.open(url)
+        say(f"Could not open the app window ({e}) - opening in your browser instead.")
+        _browser_forever(url)
         return
-    finally:
-        # Closing the window ends the app: stop the local server too.
-        pass
-    os._exit(0)
+    os._exit(0)   # closing the window ends the app, server and all
+
+
+def _browser_forever(url: str) -> None:
+    """No window available (e.g. a Linux desktop without WebKitGTK or Qt): use the browser, and keep
+    the local server running - returning here would end the app the moment the page opened."""
+    globals()["_BROWSER_URL"] = url
+    webbrowser.open(url)
+    threading.Event().wait()
 
 
 def already_running() -> bool:
