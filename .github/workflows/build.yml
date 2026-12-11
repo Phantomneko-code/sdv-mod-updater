@@ -61,8 +61,6 @@ jobs:
       - name: Build the exe
         run: >
           python -m PyInstaller --noconfirm --clean --onefile --windowed
-          # --windowed: no console window, ever. The app is a window, not a terminal,
-          # and it keeps its own log (launch.log) instead of printing to one.
           --name SDVModUpdater
           --icon "${{ github.workspace }}\app\installer\app.ico"
           --version-file "${{ github.workspace }}\app\version_info.txt"
