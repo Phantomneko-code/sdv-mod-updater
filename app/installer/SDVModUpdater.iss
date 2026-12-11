@@ -5,7 +5,7 @@
 ; build_installer.bat passes the version in (/DAppVersion=...). The default below is only for a
 ; manual compile; tools/bump_version.py keeps it in step with launcher.py.
 #ifndef AppVersion
-  #define AppVersion "1.1.7"
+  #define AppVersion "1.1.8"
 #endif
 #define EngineVersion "1.2.1"
 #define AppExe "SDVModUpdater.exe"
@@ -46,6 +46,13 @@ PrivilegesRequired=lowest
 ; %LOCALAPPDATA%\Programs anyway, and then cannot start the app from the folder it reports.
 PrivilegesRequiredOverridesAllowed=
 UsePreviousPrivileges=no
+; Updating an existing install: same AppId, so this setup finds the copy already there, keeps its
+; folder and shortcuts, and replaces the files - it is an upgrade, not a second install. If the
+; app is open it is closed for the file swap and started again afterwards, so an update can be
+; run with the app running. The settings (API key, Mods folder) are never touched.
+UsePreviousAppDir=yes
+CloseApplications=yes
+RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

@@ -17,10 +17,14 @@ Run:  python bridge.py [--port 8765] [--no-open]
 """
 from __future__ import annotations
 
+import getpass
+import io
 import json
 import mimetypes
 import os
+import queue
 import re
+import runpy
 import secrets
 import shutil
 import socket
@@ -103,38 +107,6 @@ QUESTION_PATTERNS = [
 ]
 # Copied into the engine's own interpreter at start-up. getpass writes its prompt with
 # sys.stderr.write(), which on Windows goes to the console: we send a copy down a pipe instead.
-STARTUP_TAP = r"""
-import os, sys
-_path = os.environ.pop('SDV_TAP_FILE', '')
-if _path:
-    _write = sys.stderr.write
-    def _tap(text):
-        try:
-            with open(_path, 'a', encoding='utf-8') as fh:
-                fh.write(str(text))
-        except OSError:
-            pass
-        return _write(text)
-    sys.stderr.write = _tap
-    sys.__stderr__.write = _tap
-    _getpass = __import__('getpass')
-    def _getpass_tapped(prompt='Password: ', stream=None):
-        # Ask on stdin, not on the console: with the console hidden there is no console to read,
-        # and Windows' getpass reads the keyboard directly - it would sit there for ever.
-        try:
-            with open(_path, 'a', encoding='utf-8') as fh:
-                fh.write(str(prompt))
-        except OSError:
-            pass
-        sys.stdout.write(str(prompt))
-        sys.stdout.flush()
-        return sys.stdin.readline().rstrip('\r\n')
-    _getpass.getpass = _getpass_tapped
-    sys.argv = sys.argv[1:]
-    _main = sys.argv[0]
-    import runpy
-    runpy.run_path(_main, run_name='__main__')
-"""
 
 KEY_PROMPT = re.compile(r"Paste it here \(it won't show as you paste\) and press Enter: ?$")
 
@@ -158,6 +130,72 @@ def say(text: str) -> None:
         pass
 
 
+class _Sink(io.TextIOBase):
+    """Everything the engine prints, turned into job lines as it is written.
+
+    The engine draws progress with "\\r" and pads it with spaces, so a line is only complete when
+    the engine starts a new one; each write is handed over whole and split here.
+    """
+
+    def __init__(self, app, job):
+        self.app = app
+        self.job = job
+        self.buf = ""
+
+    def write(self, text) -> int:
+        if not isinstance(text, str):
+            text = str(text)
+        self.buf += text
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            self.app._line(self.job, line.rstrip("\r"), is_prompt=False)
+        # A carriage return on its own means the engine is redrawing the same line: keep the tail.
+        if "\r" in self.buf:
+            self.buf = self.buf.rsplit("\r", 1)[1]
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+class _Answers(io.TextIOBase):
+    """The engine's questions, answered by the app instead of a console.
+
+    getpass() is replaced, so a prompt becomes a job question and the answer comes back from the
+    page. readline() is what the engine's own input() uses: it waits for the next answer and
+    reports end-of-input if the run is stopped, which is what ends a waiting engine cleanly.
+    """
+
+    def __init__(self):
+        self.queue: "queue.Queue[str | None]" = queue.Queue()
+        self.job = None
+
+    def getpass(self, prompt="Password: ", stream=None) -> str:
+        self.job.lines.append(str(prompt).rstrip())
+        self.job.status = "waiting"
+        self.job.question = {"kind": "answer", "prompt": str(prompt).rstrip(), "secret": True}
+        value = self.queue.get()
+        self.job.status = "running"
+        self.job.question = None
+        if value is None:
+            raise EOFError("stopped")
+        self.job.lines.append("> " + "*" * 8)
+        return value
+
+    def readline(self, size=-1) -> str:
+        value = self.queue.get()
+        if value is None:
+            return ""      # end of input: input() raises EOFError, the engine stops waiting
+        self.job.lines.append("> " + value)
+        return value + "\n"
+
+    def writable(self) -> bool:
+        return False
+
+
 class Job:
     """One engine run."""
 
@@ -179,6 +217,7 @@ class Job:
         self.backup_root = None
         self.tap = None          # read end of the pipe the engine's stderr copy arrives on
         self.tap_buf = ""
+        self.answers = None      # the queue the engine's questions read their answers from
 
 
 # --------------------------------------------------------------------------
@@ -316,17 +355,13 @@ class App:
         # The engine reads its key once at start: never launch it without one.
         if not self.has_key():
             raise RuntimeError("Add your Nexus Mods API key in Setup first.")
-        # The engine is a plain Python script: always run it with a real python, never the frozen exe.
-        # (A frozen build unpacks bridge.py to a temp folder, so DATA_DIR is passed on explicitly.)
-        # In a frozen build sys.executable is this exe, which PyInstaller turns back into a Python
-        # interpreter when it is given a script - so the engine runs on the interpreter already
-        # inside the app. Nothing else is needed on the machine, and nothing can pick up a stray
-        # "python" from PATH (which used to open its own console window).
-        python = sys.executable
-        # The cache hook runs first, then the tap, then the engine itself.
+        # The engine is a plain Python script, and it runs INSIDE the app: in its own thread, on
+        # the interpreter already in this process. Nothing is spawned, so no second window can
+        # appear and there is no console to hide. (A frozen app re-launching itself as "python"
+        # opened a second, blank app window and got no usable stdout: that is what hid the
+        # Update button, because the engine's "N mod(s) have updates" never arrived.)
         _cache_load()
-        prelude = CACHE_HOOK + "\n" + STARTUP_TAP
-        args = [python, "-u", "-c", prelude, str(ENGINE), "--no-pause"]
+        args = [str(ENGINE), "--no-pause"]
         if mode == "check":
             args.append("--check")
         elif mode == "update":
@@ -348,95 +383,50 @@ class App:
         return job
 
     def _run(self, job: Job) -> None:
-        env = dict(os.environ)
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-        tap_path = Path(tempfile.gettempdir()) / f"sdv_tap_{job.id}.txt"
+        """Run the engine in this process, in this thread, and turn what it prints into job lines.
+
+        Nothing is spawned: no second window, no console, no Python needed on the machine. The
+        engine's prints are caught by swapping sys.stdout/sys.stderr for a sink for the duration
+        of the run, and its questions (getpass, and the numbered choices) are caught by the tap
+        installed below, which reads answers from the app instead of a console.
+        """
+        _cache_load()   # answers from the last check, so this run does not ask Nexus again
+        sink = _Sink(self, job)
+        answers = _Answers()
+        old_out, old_err, old_in, old_argv = sys.stdout, sys.stderr, sys.stdin, sys.argv
+        old_dunder_out = sys.__stdout__
+        old_getpass = getpass.getpass
+        job.answers = answers
+        code = 1
         try:
-            tap_path.unlink()
-        except OSError:
-            pass
-        job.tap = tap_path
-        env["SDV_TAP_FILE"] = str(tap_path)
-        env["SDV_NEXUS_CACHE"] = str(NEXUS_CACHE_PATH)
-        env["SDV_NEXUS_CACHE_TTL"] = str(NEXUS_CACHE_TTL)
-        if FROZEN:
-            env["PYTHONPATH"] = str(BUNDLE)
-            env["SDV_DATA_DIR"] = str(DATA_DIR)
-        try:
-            # No console window: the engine runs hidden. Its questions are still caught, because
-            # STARTUP_TAP copies every getpass prompt into the tap file, and answers come back down
-            # its stdin - which works with no console, since getpass then reads plain stdin.
-            flags = 0
-            if sys.platform == "win32":
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            job.proc = subprocess.Popen(
-                job.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, cwd=str(DATA_DIR), env=env,
-                bufsize=0, creationflags=flags,
-            )
-        except Exception as e:  # noqa: BLE001
-            job.status = "failed"
-            job.lines.append(f"! Could not start the updater: {e}")
-            return
-
-        proc = job.proc
-        assert proc and proc.stdout
-
-        activity = {"last": time.time()}
-
-        def pump():
-            # Text lines arrive through the engine's own stdout. Prompts come from getpass, which
-            # writes to the console directly and never reaches our pipe, so the watcher below reads
-            # the engine's console window whenever this stream has gone quiet.
-            buf = ""
-            while True:
-                raw = proc.stdout.read(1)
-                if not raw:
-                    break
-                activity["last"] = time.time()
-                try:
-                    ch = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    ch = raw.decode("utf-8", errors="replace")
-                if ch in ("\r", "\n"):
-                    text, buf = buf, ""
-                    self._line(job, text, is_prompt=self._is_prompt(text))
-                    continue
-                buf += ch
-
-        def watcher():
-            since = 0.0
-            last_seen = None
-            while proc.poll() is None:
-                time.sleep(0.4)
-                if job.status == "waiting":
-                    since = 0.0
-                    continue
-                quiet = time.time() - activity["last"]
-                if quiet < 1.2:
-                    since = 0.0
-                    continue
-                since += 0.4
-                if since < 1.2:
-                    continue
-                text = self._console_text(job)
-                if not text or text == last_seen:
-                    continue
-                prompt = self._prompt_text(text)
-                if prompt:
-                    last_seen = text
-                    self._line(job, prompt, is_prompt=True)
-
-        threading.Thread(target=watcher, daemon=True).start()
-        pump()
-        code = proc.wait()
+            # Both stdout and __stdout__: the engine builds its own tee around sys.__stdout__ when it
+            # starts (so it can also write its log file), and anything left on the real one would go
+            # straight past this sink and be lost.
+            sys.stdout = sys.stderr = sink
+            sys.__stdout__ = sink
+            sys.stdin = answers
+            sys.argv = list(job.args)
+            getpass.getpass = answers.getpass
+            # The cache hook comes first (it only patches urllib), then the engine itself.
+            exec(compile(CACHE_HOOK, "<cache>", "exec"), {"__name__": "__cache__"})
+            runpy.run_path(str(ENGINE), run_name="__main__")
+            code = 0
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except BaseException as e:  # noqa: BLE001 - a broken engine must not take the app down
+            job.lines.append(f"! The updater stopped: {type(e).__name__}: {e}")
+            code = 1
+        finally:
+            sys.stdout, sys.stderr, sys.stdin, sys.argv = old_out, old_err, old_in, old_argv
+            sys.__stdout__ = old_dunder_out
+            getpass.getpass = old_getpass
+            sink.flush()
         job.exit_code = code
         if job.status == "waiting":
             job.status = "failed"
             job.lines.append("! The updater stopped without finishing.")
         else:
-            job.status = "done" if code == 0 else ("done" if code == 2 else "failed")
+            job.status = "done" if code in (0, 2) else "failed"
         # Find the backup folder of this run, for the "Open backups" button.
         try:
             backups = Path(self.mods_dir() or "").parent / "ModBackups"
@@ -462,23 +452,6 @@ class App:
             if line.startswith(("Stardew Valley Mod Updater", ">", "  ", "-")):
                 continue
         return None
-
-    def _console_text(self, job: Job) -> str:
-        """The questions the engine printed on its console since we last looked.
-
-        getpass writes its prompt straight to the console, so a tap installed in the engine's
-        interpreter (STARTUP_TAP, see _run) sends a copy of it down a private pipe.
-        """
-        if not job.tap:
-            return ""
-        try:
-            text = Path(job.tap).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
-        if not text:
-            return ""
-        job.tap_buf = text[-4000:]
-        return job.tap_buf
 
     def _line(self, job: Job, text: str, is_prompt: bool) -> None:
         text = text.replace("\x1b[K", "").rstrip()
@@ -529,29 +502,24 @@ class App:
 
     def answer(self, value: str) -> None:
         job = self.job
-        if not job or job.status != "waiting" or not job.proc or not job.proc.stdin:
+        if not job or job.status != "waiting" or not job.answers:
             raise RuntimeError("The updater isn't waiting for an answer.")
         with job.lock:
-            try:
-                # A typed key never belongs in the log or on screen.
-                job.proc.stdin.write(value.encode("utf-8") + b"\n")
-                job.proc.stdin.flush()
-            except Exception as e:  # noqa: BLE001
-                raise RuntimeError(f"Couldn't send that to the updater: {e}") from e
-            job.lines.append(("> " + ("*" * 8 if job.question and job.question.get("secret") else value)))
+            # A typed key never belongs in the log or on screen; the sink logs the answer's echo.
             job.question = None
             job.question_lines = []
             job.status = "running"
+            job.answers.queue.put(value)
 
     def cancel(self) -> None:
         job = self.job
-        if job and job.proc and job.status in ("running", "waiting"):
+        if job and job.status in ("running", "waiting"):
             job.lines.append("! Stopped by you.")
             job.status = "done"
-            try:
-                job.proc.kill()
-            except Exception:  # noqa: BLE001
-                pass
+            # The engine runs in this app, so it is stopped by telling it there is no more input:
+            # a question it is waiting on ends, and it unwinds instead of being killed mid-copy.
+            if job.answers:
+                job.answers.queue.put(None)
 
     # ---------------- log + status ----------------
     def tail_log(self, n: int = 400) -> list[str]:
@@ -837,6 +805,31 @@ def _open_window(url: str, port: int) -> None:
     os._exit(0)
 
 
+def already_running() -> bool:
+    """Is another copy of the app running? A second copy would run a second updater at once.
+
+    The first copy holds a lock on a file in DATA_DIR for as long as it lives. Windows drops the
+    lock the moment the process ends, however it ends, so a stale lock cannot keep the app shut.
+    """
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        handle = open(DATA_DIR / "app.lock", "a+")   # noqa: SIM115 - held for the life of the process
+    except OSError:
+        return False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return True
+    globals()["_LOCK_HANDLE"] = handle      # keep it open: closing it would release the lock
+    return False
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -844,6 +837,10 @@ def main(argv=None) -> int:
         # Windows opened an nxm:// link. Hand it to the engine directly, as before.
         url = argv[argv.index("--nxm") + 1] if argv.index("--nxm") + 1 < len(argv) else ""
         subprocess.run([sys.executable, str(ENGINE), "--nxm", url, "--no-pause"], cwd=str(DATA_DIR))
+        return 0
+    if already_running():
+        # Say it where the launch can be read back, then leave the first copy alone.
+        say(f"SDV Mod Updater {APP_VERSION} is already running - using that window.")
         return 0
     ensure_api_key()
     _cache_load()
