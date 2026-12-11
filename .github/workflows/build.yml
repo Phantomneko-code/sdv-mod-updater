@@ -13,6 +13,8 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+  release:
+    types: [published]
 
 # read for the build; write so the release step can create one. Without this the token is
 # read-only and gh fails with "Resource not accessible by integration".
@@ -262,8 +264,12 @@ jobs:
 
           See CHANGELOG.md for what's new.
           NOTES
-          gh release create "$GITHUB_REF_NAME" \
-            "release/SDV Mod Updater Setup $v.exe" \
-            "release/SDV-Mod-Updater-$v-x86_64.AppImage" \
-            "release/SDV-Mod-Updater-$v-macOS.dmg" \
-            --title "SDV Mod Updater $v" --notes-file notes.md --verify-tag
+          files=("release/SDV Mod Updater Setup $v.exe" "release/SDV-Mod-Updater-$v-x86_64.AppImage" "release/SDV-Mod-Updater-$v-macOS.dmg")
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Published from the Releases page: attach the three builds to it.
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "SDV Mod Updater $v" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --title "SDV Mod Updater $v" --notes-file notes.md --verify-tag
+          fi
