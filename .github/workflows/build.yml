@@ -64,7 +64,7 @@ jobs:
       # Each step is its own log section, so a failure says which one broke.
       - name: Build the exe
         run: >
-          python -m PyInstaller --noconfirm --clean --onefile --windowed
+          python -m PyInstaller --noconfirm --clean --onedir --windowed
           --name SDVModUpdater
           --icon "${{ github.workspace }}\app\installer\app.ico"
           --version-file "${{ github.workspace }}\app\version_info.txt"
@@ -79,7 +79,7 @@ jobs:
       # reach for the real one, and the engine-run step is honestly reported as skipped.
       - name: Test the exe (starts, answers, runs the engine)
         run: >
-          python tools\smoke_test.py dist\SDVModUpdater.exe
+          python tools\smoke_test.py dist\SDVModUpdater\SDVModUpdater.exe
           --expect-version ${{ steps.version.outputs.version }}
           --data-dir "${{ runner.temp }}\sdv-smoke-data"
 
@@ -102,9 +102,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SDV-Mod-Updater-${{ steps.version.outputs.version }}
-          path: |
-            app/dist/SDVModUpdater.exe
-            app/dist/SDV Mod Updater Setup *.exe
+          path: app/dist/SDV Mod Updater Setup *.exe
           if-no-files-found: warn
           retention-days: 30
 
