@@ -113,7 +113,7 @@ however it ends, so a crashed copy never locks the app out.
 Two passes, and the build runs both:
 
 ```
-python app\tools\smoke_test.py app\dist\SDVModUpdater.exe --expect-version 1.1.8
+python app\tools\smoke_test.py app\dist\SDVModUpdater\SDVModUpdater.exe --expect-version 1.1.8
 python app\tools\install_test.py "app\dist\SDV Mod Updater Setup 1.1.8.exe" --expect-version 1.1.8
 ```
 
@@ -153,13 +153,13 @@ To build by hand, from `app/`:
 ```
 python tools\bump_version.py 1.1.9      # or: patch | minor | major
 python -m pip install pyinstaller pywebview
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name SDVModUpdater ^
+python -m PyInstaller --noconfirm --clean --onedir --windowed --name SDVModUpdater ^
     --icon installer\app.ico --version-file version_info.txt ^
     --add-data "ui;ui" --add-data "..\sdv_mod_updater.py;." ^
     --hidden-import webview --hidden-import webview.platforms.edgechromium ^
     --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
     --distpath dist --workpath build --specpath build launcher.py
-python tools\smoke_test.py dist\SDVModUpdater.exe --expect-version 1.1.9
+python tools\smoke_test.py dist\SDVModUpdater\SDVModUpdater.exe --expect-version 1.1.9
 "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.9 installer\SDVModUpdater.iss
 python tools\install_test.py "dist\SDV Mod Updater Setup 1.1.9.exe" --expect-version 1.1.9
 ```
@@ -172,7 +172,7 @@ prints can be seen — `say()` in `bridge.py` writes both to the console (when t
 `launch.log`, so start-up lines and the per-launch URL are always readable there.
 
 PyInstaller must run **after** `bump_version.py` (the exe's version block is read at build time) and the
-Inno Setup compile must run after PyInstaller (it packages `dist\SDVModUpdater.exe`). Skipping one is how
+Inno Setup compile must run after PyInstaller (it packages the `dist\SDVModUpdater` folder). Skipping one is how
 you end up with a Setup exe from the previous version — the install test's `--expect-version` catches it.
 
 **Never edit a version number by hand.** `tools/bump_version.py` writes `APP_VERSION` in `app/launcher.py` and
