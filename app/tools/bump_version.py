@@ -69,7 +69,7 @@ def write(version: str) -> None:
     VERSION_INFO.write_text(text, encoding="utf-8")
 
     text = ISS.read_text(encoding="utf-8")
-    # The default sits under "#ifndef AppVersion"; build_installer.bat passes the real one with /D.
+    # The default sits under "#ifndef AppVersion"; the build passes the real one with ISCC /DAppVersion.
     text, n = re.subn(r'(#ifndef AppVersion\s*\n\s*#define AppVersion )"[^"]+"',
                       rf'\1"{version}"', text, count=1)
     if n != 1:

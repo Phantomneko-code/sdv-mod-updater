@@ -76,21 +76,18 @@ cd app
 python bridge.py                 # own window;  --browser opens it in your browser instead
 ```
 
-Build a release (bumps the version, builds the exe, tests it, builds the installer, installs it into a
-throwaway folder, tests that, uninstalls it — any failure stops the build):
-
-```
-cd app
-build_installer.bat              # patch bump;  minor | major | 2.3.1 | same also work
-```
+Build a release by pushing a tag - `git tag v1.1.2 && git push origin v1.1.2`. GitHub builds the exe, tests
+it, builds the installer, installs it into a throwaway folder, tests that, and attaches the Setup exe to a
+release. A failing test stops it before anything is published. To build by hand, see
+[CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, how the console-question bridge works, and
 what the two test passes check.
 
 ## Building the installer (for the author)
-**On your PC:** double-click `build_installer.bat`. It sets up its own Python 3.12 build environment and Inno Setup if needed (your normal Python is untouched), then puts `SDV Mod Updater Setup <version>.exe` in the `dist` folder.
+**Releases are built by GitHub Actions.** Push a tag `v1.1.2` and the workflow puts `SDV Mod Updater Setup 1.1.2.exe` on a GitHub release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
 
-To release a new version, change `APP_VERSION` near the top of `sdv_mod_updater.py` first.
+To release a new version, bump it with `python app\tools\bump_version.py 1.1.3` (or `patch`, `minor`, `major`) — never by hand, it keeps `APP_VERSION`, the exe's version block, the installer and this README in step.
 
 ## License
 MIT. See [LICENSE](LICENSE).

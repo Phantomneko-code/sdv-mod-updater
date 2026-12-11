@@ -20,7 +20,6 @@ You need:
 - **Python 3.8 or newer** (3.15 is what this is developed on), with `python` on PATH
 - **Windows 10/11** — the app is Windows-only: WebView2 for the window, Inno Setup for the installer
 - **[Inno Setup 6](https://jrsoftware.org/isdl.php)** — only if you want to build the installer.
-  `app/build_installer.bat` offers to install it with winget.
 
 Then:
 
@@ -58,7 +57,6 @@ Edit `app/ui/index.html` and reload the window (Ctrl+R) — there is no build st
 | `sdv_mod_updater.py` | The engine, at the repo root. The app runs this very file and packs it into the exe. **Do not edit** |
 | `app/version_info.txt` | The exe's version block (Windows Properties → Details) |
 | `app/installer/SDVModUpdater.iss` | Inno Setup script; `app/installer/app.ico` is the icon |
-| `app/build_installer.bat` | One-click release: bump, build, test, install-test |
 | `app/tools/` | The build's helpers: version bumping and the two test passes |
 
 Data lives in one folder per machine: `%LOCALAPPDATA%\SDV Mod Updater` for the installed app, `app/` when run from source (`app/updater_config.json`, `app/updater_log.txt`, `app/app_settings.json`). **Never commit
@@ -107,18 +105,28 @@ Things worth knowing when writing tests here:
 
 ## Build a release
 
+**Releases are built by the GitHub workflow**, not on your PC: push a tag `v1.1.2` and
+`.github/workflows/build.yml` builds the exe, tests it, builds the installer, installs it into a throwaway
+folder, tests that, and attaches the Setup exe to a release. It refuses a tag that does not match
+`APP_VERSION`, and a failing test stops it before anything is published. Close a running copy of the app first.
+
+To build by hand, from `app/`:
+
 ```
-cd app
-build_installer.bat            bump patch (1.1.1 -> 1.1.2), build, test
-build_installer.bat minor      bump minor, build, test
-build_installer.bat major      bump major, build, test
-build_installer.bat 2.3.1      set that version, build, test
-build_installer.bat same       rebuild, test, keep the version
+python tools\bump_version.py 1.1.2      # or: patch | minor | major
+python -m pip install pyinstaller pywebview
+python -m PyInstaller --noconfirm --clean --onefile --console --name SDVModUpdater ^
+    --icon installer\app.ico --version-file version_info.txt ^
+    --add-data "ui;ui" --add-data "..\sdv_mod_updater.py;." ^
+    --hidden-import webview --hidden-import webview.platforms.edgechromium ^
+    --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
+    --distpath dist --workpath build --specpath build launcher.py
+python tools\smoke_test.py dist\SDVModUpdater.exe --expect-version 1.1.2
+"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.2 installer\SDVModUpdater.iss
+python tools\install_test.py "dist\SDV Mod Updater Setup 1.1.2.exe" --expect-version 1.1.2
 ```
 
-It closes a running copy of the app, bumps the version, builds the exe, tests it, builds the installer,
-installs it into a throwaway folder, tests that, and uninstalls it. Any failure stops the build — nothing
-in `dist\` is fit to ship if a test failed. Expect roughly two minutes.
+Any failure means nothing in `dist\` is fit to ship.
 
 **Never edit a version number by hand.** `tools/bump_version.py` writes `APP_VERSION` in `app/launcher.py` and
 keeps `app/version_info.txt`, `app/installer/SDVModUpdater.iss` and the filename in `README.md` in step. If they
@@ -137,7 +145,7 @@ drift, the exe reports one version and the installer another, and the build's ow
 
 1. Fork, branch, make the change.
 2. Run `python bridge.py` and try the thing you changed by hand.
-3. Run the two tests; run `app/build_installer.bat` if you touched the build, the installer or packaging.
+3. Run the two tests; rebuild by hand (see *Build a release*) if you touched the build, the installer or packaging.
 4. Open a pull request saying what changed, how you tested it, and what you could not test.
 
 If you changed what users see, add a line to `README.md`. If you bumped the version, say so — the

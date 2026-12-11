@@ -57,7 +57,7 @@ jobs:
           Write-Host "app version $v"
           "version=$v" >> $env:GITHUB_OUTPUT
 
-      # Same steps as build_installer.bat, spelled out so each one is its own log section.
+      # Each step is its own log section, so a failure says which one broke.
       - name: Build the exe
         run: >
           python -m PyInstaller --noconfirm --clean --onefile --console
