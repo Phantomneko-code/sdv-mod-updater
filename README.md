@@ -6,7 +6,7 @@ Updates all your Stardew Valley mods from Nexus Mods (and GitHub) in one go, the
 or from the [latest GitHub release](https://github.com/Phantomneko-code/sdv-mod-updater/releases/latest) — same installer, no Nexus account needed to download it.
 
 ## Install
-1. Download **SDV Mod Updater Setup 1.1.8.exe** from either link above and run it.
+1. Download **SDV Mod Updater Setup 1.1.9.exe** from either link above and run it.
    - The installer isn't digitally signed yet, so Windows SmartScreen may show "Windows protected your PC". If you'd rather not run an unsigned .exe, use the Python version instead: it's one readable file, [`sdv_mod_updater.py`](sdv_mod_updater.py), and does exactly the same thing.
    - No admin rights and no Python needed.
 2. Close Stardew Valley, then open **Update Stardew Valley Mods** (desktop or Start menu).
@@ -54,7 +54,7 @@ Options (add after the command, e.g. `python sdv_mod_updater.py --check`):
 | `--yes` | update everything without asking |
 | `--only 1915` / `--only "lookup"` | only that Nexus ID or name (can be repeated) |
 | `--mods-dir "D:\...\Mods"` | use a different Mods folder |
-| `--vortex update` / `--vortex skip` | change what happens to Vortex-installed mods |
+| `--vortex skip` | leave Vortex-installed mods alone for this run (by default they're updated like any other) |
 | `--register-nxm` / `--unregister-nxm` | take over / give back the Mod Manager Download button |
 | `--install-new-components` | also install extra parts that come in an update's download |
 | `--reset-key` | enter a new API key |
@@ -92,16 +92,15 @@ release. A failing test stops it before anything is published. To build by hand,
 Only one copy of the app runs at a time: a second launch says "already running" in `launch.log` and leaves
 the first window alone.
 
-Checks are cached. The engine asks Nexus twice per mod, and the answers stay good for a while, so the app
-keeps them in `nexus_cache.json` (30 minutes) and hands them to the engine through a small hook in
-`app/bridge.py`. A second check is seconds instead of minutes. `sdv_mod_updater.py` is not modified for
-this. Delete `nexus_cache.json` to force fresh answers.
+Checks are fast. After the first check, the updater asks Nexus once which mods changed and only
+re-checks those, 8 at a time. The log lists every mod as it's checked. To force a full fresh check,
+delete `check_cache` from `updater_state.json`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, how the engine's questions reach the window,
 and what the two test passes check.
 
 ## Building the installer (for the author)
-**Releases are built by GitHub Actions.** Push a tag `v1.1.8` and the workflow puts `SDV Mod Updater Setup 1.1.8.exe` on a GitHub release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
+**Releases are built by GitHub Actions.** Push a tag `v1.1.8` and the workflow puts `SDV Mod Updater Setup 1.1.9.exe` on a GitHub release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
 
 To release a new version, bump it with `python app\tools\bump_version.py 1.1.9` (or `patch`, `minor`, `major`) — never by hand, it keeps `APP_VERSION`, the exe's version block, the installer and this README in step.
 

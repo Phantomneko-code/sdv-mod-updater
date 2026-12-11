@@ -12,7 +12,7 @@ from pathlib import Path
 import bridge
 
 APP_NAME = "SDV Mod Updater"
-APP_VERSION = "1.1.8"
+APP_VERSION = "1.1.9"
 
 if __name__ == "__main__":
     # This file is also PyInstaller's entry script, and in a frozen build it is imported as

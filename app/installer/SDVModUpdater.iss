@@ -5,9 +5,9 @@
 ; build_installer.bat passes the version in (/DAppVersion=...). The default below is only for a
 ; manual compile; tools/bump_version.py keeps it in step with launcher.py.
 #ifndef AppVersion
-  #define AppVersion "1.1.8"
+  #define AppVersion "1.1.9"
 #endif
-#define EngineVersion "1.2.1"
+#define EngineVersion "1.2.2"
 #define AppExe "SDVModUpdater.exe"
 #define AppPublisher "Phantomneko"
 #define AppCopyright "MIT License"
@@ -87,7 +87,16 @@ Filename: "{app}\{#AppExe}"; Description: "Start {#AppName} now"; Flags: nowait 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Answer: Integer;
+  Handler: String;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // If this app handles "Mod Manager Download" (nxm://) links, stop it pointing at a deleted exe.
+    // Vortex or another manager registers itself again the next time it starts.
+    if RegQueryStringValue(HKCU, 'Software\Classes\nxm\shell\open\command', '', Handler) then
+      if Pos('sdvmodupdater', Lowercase(Handler)) > 0 then
+        RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\nxm');
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     if DirExists(ExpandConstant('{localappdata}\SDV Mod Updater')) then
