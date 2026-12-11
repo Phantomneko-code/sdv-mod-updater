@@ -74,7 +74,7 @@ echo == 3/7  Building SDVModUpdater.exe
     --icon "%~dp0installer\app.ico" ^
     --version-file "%~dp0version_info.txt" ^
     --add-data "%~dp0ui;ui" ^
-    --add-data "%~dp0python\sdv_mod_updater.py;." ^
+    --add-data "%~dp0..\sdv_mod_updater.py;." ^
     --hidden-import webview --hidden-import webview.platforms.edgechromium ^
     --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
     --distpath dist --workpath build --specpath build ^

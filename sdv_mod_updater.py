@@ -63,7 +63,11 @@ APP_VERSION = "1.2.1"
 GAME = "stardewvalley"
 API_ROOT = "https://api.nexusmods.com/v1"
 FROZEN = bool(getattr(sys, "frozen", False))  # running as the installed .exe (no Python needed)
-if FROZEN:
+if os.environ.get("SDV_DATA_DIR"):
+    # Set by the app: settings, state and log live in one folder (the app's data folder).
+    SCRIPT_DIR = Path(os.environ["SDV_DATA_DIR"])
+    SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+elif FROZEN:
     # The installed program keeps its settings and log in %LOCALAPPDATA%\SDV Mod Updater
     SCRIPT_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "SDV Mod Updater"
     SCRIPT_DIR.mkdir(parents=True, exist_ok=True)

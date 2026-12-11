@@ -65,7 +65,7 @@ jobs:
           --icon "${{ github.workspace }}\app\installer\app.ico"
           --version-file "${{ github.workspace }}\app\version_info.txt"
           --add-data "${{ github.workspace }}\app\ui;ui"
-          --add-data "${{ github.workspace }}\app\python\sdv_mod_updater.py;."
+          --add-data "${{ github.workspace }}\sdv_mod_updater.py;."
           --hidden-import webview --hidden-import webview.platforms.edgechromium
           --collect-all webview --collect-all clr_loader --collect-all pythonnet
           --distpath dist --workpath build --specpath build

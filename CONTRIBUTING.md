@@ -4,9 +4,9 @@ Thanks for helping. This is a desktop front end for the Stardew Valley Mod Updat
 window (WebView2), a local server, and an installer. Everything is plain Python and one HTML file; there
 is no framework and no bundler to learn.
 
-**The one rule that matters:** the engine is `sdv_mod_updater.py` at the repo root, and the app bundles a
-copy of it as `app/python/sdv_mod_updater.py`. Keep the two the same — the only difference allowed is the
-`SDV_DATA_DIR` hook, which lets the app and the engine share one settings folder. All the safety behaviour
+**The one rule that matters:** the engine is `sdv_mod_updater.py` at the repo root — one file, no second
+copy. The app runs that same file from source and packs it into the exe for the installer, so what you test
+is what ships. All the safety behaviour
 people rely on — `ModBackups/<date-time>/` before each replaced mod, `config.json` preserved, mods without an
 update key never touched, refusing to run while the game is open — comes from that script. If you think the
 engine itself has a bug, fix it in the engine, not in the window around it.
@@ -43,8 +43,8 @@ python bridge.py --port 8811     # a different port
 
 or double-click `app/Start SDV Mod Updater.bat`, which does the same thing.
 
-Run it **from `app/`**. The bridge finds `python/sdv_mod_updater.py` and `ui/index.html` from there;
-the installed exe has both packed inside itself.
+Run it **from `app/`**. The bridge finds `ui/index.html` there and `sdv_mod_updater.py` one level up; the
+installed exe has both packed inside itself.
 
 Edit `app/ui/index.html` and reload the window (Ctrl+R) — there is no build step for the UI.
 
@@ -55,7 +55,7 @@ Edit `app/ui/index.html` and reload the window (Ctrl+R) — there is no build st
 | `app/launcher.py` | Entry point of the built exe. Holds `APP_NAME` and `APP_VERSION` — **the only copy of the version** |
 | `app/bridge.py` | The local server: starts the engine, relays its output, answers the UI's API calls |
 | `app/ui/index.html` | The whole UI: markup, styles and script in one file |
-| `app/python/sdv_mod_updater.py` | The engine the app bundles. Same script as the root one, plus one hook (`SDV_DATA_DIR`) so the app and the engine share a settings folder. **Do not edit** |
+| `sdv_mod_updater.py` | The engine, at the repo root. The app runs this very file and packs it into the exe. **Do not edit** |
 | `app/version_info.txt` | The exe's version block (Windows Properties → Details) |
 | `app/installer/SDVModUpdater.iss` | Inno Setup script; `app/installer/app.ico` is the icon |
 | `app/build_installer.bat` | One-click release: bump, build, test, install-test |

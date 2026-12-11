@@ -61,11 +61,12 @@ app\bridge.py          local server: runs the engine, relays its output, turns i
                        questions (API key, multi-file mods, Vortex) into prompts in the window
 app\ui\index.html      the whole UI in one file
 app\launcher.py        entry point of the built exe; the only copy of the app's version
-app\python\            the engine copy the app bundles (same script, plus SDV_DATA_DIR so the
-                       app and the engine share one settings folder)
 app\tools\             version bumping and the two test passes
 app\installer\         Inno Setup script and icon
 ```
+
+The engine is `sdv_mod_updater.py` at the repo root: the app runs that one file from source and packs it
+into the exe, so there is only ever one copy.
 
 Run it from source:
 

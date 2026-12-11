@@ -41,9 +41,9 @@ BUNDLE = Path(getattr(sys, "_MEIPASS", HERE))   # read-only files packed into th
 
 
 def _find_engine() -> Path:
-    """The engine sits beside bridge.py when frozen, in python/ when run from source."""
-    for candidate in (BUNDLE / "sdv_mod_updater.py", HERE / "sdv_mod_updater.py",
-                      HERE / "python" / "sdv_mod_updater.py"):
+    """The engine is packed into the exe when frozen; from source it is one level up (repo root)."""
+    for candidate in (BUNDLE / "sdv_mod_updater.py", HERE.parent / "sdv_mod_updater.py",
+                      HERE / "sdv_mod_updater.py"):
         if candidate.is_file():
             return candidate
     return BUNDLE / "sdv_mod_updater.py"

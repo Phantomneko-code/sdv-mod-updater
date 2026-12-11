@@ -1,6 +1,6 @@
 @echo off
 title Stardew Valley Mod Updater
-rem Run from the project root: bridge.py reads python/sdv_mod_updater.py and ui/index.html from here.
+rem Run from this folder: bridge.py reads ui/index.html here and the engine one level up.
 cd /d "%~dp0"
 
 rem Find a Python to run the local updater app.
