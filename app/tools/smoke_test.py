@@ -218,7 +218,8 @@ def main(argv=None) -> int:
             except Exception:  # noqa: BLE001
                 proc.kill()
             # the frozen exe leaves a child holding the server: close anything still on the port
-            subprocess.run(["taskkill", "/f", "/im", "SDVModUpdater.exe"], capture_output=True)
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/f", "/im", "SDVModUpdater.exe"], capture_output=True)
 
     print("All checks passed.", flush=True)
     return 0

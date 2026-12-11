@@ -1,5 +1,15 @@
 # Changelog
 
+## App 1.2.0 (updater engine 1.2.3)
+
+**Now for Linux and macOS**
+- **Linux:** one AppImage file, nothing to install. The app opens in your web browser and has a Quit button. It finds Steam (including Flatpak and Snap Steam) and GOG installs. Mod Manager Download links work too, and "Give it back" hands them back to whatever had them before.
+- **macOS (Apple Silicon):** a .dmg with the app in its own window. Free Nexus accounts use the Downloads-folder mode there.
+- Settings live in each system's usual place: `%LOCALAPPDATA%` on Windows (unchanged), `~/Library/Application Support` on macOS, and `~/.local/share` on Linux.
+- Linux finds your real Downloads folder, even when it has a translated name.
+- If the app's window can't open, it now carries on in the browser instead of closing.
+- Every release is built and tested on all three systems before it's published.
+
 ## App 1.1.9 (updater engine 1.2.2)
 
 **Faster, and you can see what it's doing**
