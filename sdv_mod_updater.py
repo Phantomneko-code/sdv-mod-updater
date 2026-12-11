@@ -39,6 +39,7 @@ Needs Python 3.8+ and nothing else. .7z and .rar mods are unpacked with py7zr,
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import getpass
 import json
 import os
@@ -48,6 +49,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -59,7 +61,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "SDV-Mod-Updater"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 GAME = "stardewvalley"
 API_ROOT = "https://api.nexusmods.com/v1"
 FROZEN = bool(getattr(sys, "frozen", False))  # running as the installed .exe (no Python needed)
@@ -79,6 +81,8 @@ LOG_PATH = SCRIPT_DIR / "updater_log.txt"
 API_KEYS_URL = "https://next.nexusmods.com/settings/api-keys"
 VORTEX_MARKER = "__folder_managed_by_vortex"
 PRESERVE_FILES = ["config.json"]  # kept from the old mod folder on update
+CHECK_WORKERS = 8                 # mods asked about at the same time
+CHECK_CACHE_MAX_AGE = 27 * 86400  # Nexus can list what changed in the last month, no further back
 
 
 # --------------------------------------------------------------------------
@@ -91,8 +95,11 @@ def say(msg: str = "") -> None:
 
 def progress(text: str) -> None:
     """Progress lines go to the console only, not the log file."""
-    sys.__stdout__.write(text)
-    sys.__stdout__.flush()
+    out = sys.__stdout__ or sys.stdout   # a windowed app has no console at all
+    if out is None:
+        return
+    out.write(text)
+    out.flush()
 
 
 def ask_yes_no(question: str, default: bool = True) -> bool:
@@ -122,6 +129,10 @@ def save_json_file(path: Path, data) -> None:
 def load_lenient_json(path: Path):
     """SMAPI manifests may contain comments and trailing commas; strip them."""
     text = path.read_text(encoding="utf-8-sig", errors="replace")
+    try:
+        return json.loads(text)   # most manifests are plain JSON: skip the slow clean-up below
+    except ValueError:
+        pass
 
     # Pass 1: drop // and /* */ comments outside of strings.
     out, i, n, in_str = [], 0, len(text), False
@@ -311,29 +322,40 @@ def github_repo_from_keys(keys) -> str | None:
     return None
 
 
-def is_vortex_managed(folder: Path, mods_dir: Path) -> bool:
+def is_vortex_managed(folder: Path, mods_dir: Path, _marker_cache=None) -> bool:
     """Vortex hard-links files from its own storage and drops a marker file in folders it owns."""
     try:
         if (folder / "manifest.json").stat().st_nlink > 1:
             return True
     except OSError:
         pass
-    current = folder
+    cache = {} if _marker_cache is None else _marker_cache
+    current, seen = folder, []
     while True:
+        if current in cache:
+            hit = cache[current]
+            break
+        seen.append(current)
         if (current / VORTEX_MARKER).exists():
-            return True
+            hit = True
+            break
         if current == mods_dir or current.parent == current:
-            return False
+            hit = False
+            break
         current = current.parent
+    for f in seen:              # a marker higher up covers every folder below it
+        cache[f] = hit
+    return hit
 
 
 def scan_mods(mods_dir: Path):
     """Find every folder with a manifest.json, like SMAPI does."""
-    found, problems = [], []
+    found, problems, manifests = [], [], []
 
     def walk(folder: Path, depth: int):
         try:
-            entries = sorted(p for p in folder.iterdir() if p.is_dir())
+            with os.scandir(folder) as it:
+                entries = sorted((Path(e.path) for e in it if e.is_dir()), key=lambda p: p.name)
         except OSError as e:
             problems.append(f"Can't read {folder}: {e}")
             return
@@ -342,30 +364,69 @@ def scan_mods(mods_dir: Path):
                 continue  # SMAPI ignores folders starting with a dot
             manifest = sub / "manifest.json"
             if manifest.is_file():
-                try:
-                    data = load_lenient_json(manifest)
-                    data = {k.lower(): v for k, v in data.items()}
-                    found.append(InstalledMod(
-                        folder=sub,
-                        unique_id=str(data.get("uniqueid", "")).strip(),
-                        name=str(data.get("name", sub.name)).strip(),
-                        version=str(data.get("version", "")).strip(),
-                        nexus_id=nexus_id_from_keys(data.get("updatekeys")),
-                        github_repo=github_repo_from_keys(data.get("updatekeys")),
-                        vortex=is_vortex_managed(sub, mods_dir),
-                    ))
-                except Exception as e:  # noqa: BLE001
-                    problems.append(f"Bad manifest in {sub}: {e}")
+                manifests.append(sub)
             elif depth < 6:
                 walk(sub, depth + 1)
 
     walk(mods_dir, 0)
+    markers: dict = {}
+
+    def read(sub: Path):
+        data = load_lenient_json(sub / "manifest.json")
+        return {k.lower(): v for k, v in data.items()}
+
+    # Reading hundreds of small files is mostly waiting on the disk (and on antivirus): read in parallel.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        datas = list(pool.map(lambda sub: _try(read, sub), manifests))
+    for sub, (data, err) in zip(manifests, datas):
+        if err is not None:
+            problems.append(f"Bad manifest in {sub}: {err}")
+            continue
+        try:
+            found.append(InstalledMod(
+                folder=sub,
+                unique_id=str(data.get("uniqueid", "")).strip(),
+                name=str(data.get("name", sub.name)).strip(),
+                version=str(data.get("version", "")).strip(),
+                nexus_id=nexus_id_from_keys(data.get("updatekeys")),
+                github_repo=github_repo_from_keys(data.get("updatekeys")),
+                vortex=is_vortex_managed(sub, mods_dir, markers),
+            ))
+        except Exception as e:  # noqa: BLE001
+            problems.append(f"Bad manifest in {sub}: {e}")
     return found, problems
+
+
+def _try(fn, *args):
+    try:
+        return fn(*args), None
+    except Exception as e:  # noqa: BLE001
+        return None, e
+
+
+def _steam_libraries(steam_roots) -> list:
+    """Every Steam library folder: the Steam folder itself plus those in libraryfolders.vdf."""
+    libraries = []
+    for root in steam_roots:
+        if root in libraries:
+            continue
+        libraries.append(root)
+        vdf = root / "steamapps" / "libraryfolders.vdf"
+        try:
+            text = vdf.read_text(errors="ignore") if vdf.is_file() else ""
+        except OSError:
+            text = ""
+        for m in re.finditer(r'"path"\s+"(.+?)"', text):
+            lib = Path(m.group(1).replace("\\\\", "\\"))
+            if lib not in libraries:
+                libraries.append(lib)
+    return libraries
 
 
 def find_mods_dir() -> Path | None:
     candidates = []
     system = platform.system()
+    home = Path.home()
     if system == "Windows":
         steam_roots = []
         try:
@@ -375,14 +436,7 @@ def find_mods_dir() -> Path | None:
         except Exception:  # noqa: BLE001
             pass
         steam_roots += [Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")]
-        libraries = []
-        for root in steam_roots:
-            libraries.append(root)
-            vdf = root / "steamapps" / "libraryfolders.vdf"
-            if vdf.is_file():
-                for m in re.finditer(r'"path"\s+"(.+?)"', vdf.read_text(errors="ignore")):
-                    libraries.append(Path(m.group(1).replace("\\\\", "\\")))
-        for lib in libraries:
+        for lib in _steam_libraries(steam_roots):
             candidates.append(lib / "steamapps" / "common" / "Stardew Valley" / "Mods")
         candidates += [
             Path(r"C:\Program Files (x86)\GOG Galaxy\Games\Stardew Valley\Mods"),
@@ -390,29 +444,55 @@ def find_mods_dir() -> Path | None:
             Path(r"C:\XboxGames\Stardew Valley\Content\Mods"),
         ]
     elif system == "Darwin":
-        candidates.append(Path.home() / "Library/Application Support/Steam/steamapps/common/"
-                          "Stardew Valley/Contents/MacOS/Mods")
-    else:
+        for lib in _steam_libraries([home / "Library/Application Support/Steam"]):
+            candidates.append(lib / "steamapps/common/Stardew Valley/Contents/MacOS/Mods")
         candidates += [
-            Path.home() / ".local/share/Steam/steamapps/common/Stardew Valley/Mods",
-            Path.home() / ".steam/steam/steamapps/common/Stardew Valley/Mods",
-            Path.home() / "GOG Games/Stardew Valley/game/Mods",
+            Path("/Applications/Stardew Valley.app/Contents/MacOS/Mods"),        # GOG
+            home / "Applications/Stardew Valley.app/Contents/MacOS/Mods",
+        ]
+    else:
+        steam_roots = [
+            home / ".local/share/Steam",
+            home / ".steam/steam",
+            home / ".steam/debian-installation",
+            home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",   # Flatpak Steam
+            home / "snap/steam/common/.local/share/Steam",                    # Snap Steam
+        ]
+        for lib in _steam_libraries(steam_roots):
+            candidates.append(lib / "steamapps/common/Stardew Valley/Mods")
+        candidates += [
+            home / "GOG Games/Stardew Valley/game/Mods",
+            home / "Games/stardew-valley/drive_c/GOG Games/Stardew Valley/Mods",
         ]
     for c in candidates:
-        if c.is_dir():
-            return c
+        try:
+            if c.is_dir():
+                return c
+        except OSError:
+            continue
     return None
 
 
 def game_is_running() -> bool:
-    if platform.system() != "Windows":
-        return False
+    if platform.system() == "Windows":
+        try:
+            raw = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, timeout=10,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            out = raw.decode("utf-8", errors="replace").lower()  # odd names can't crash the check
+        except Exception:  # noqa: BLE001
+            return False
+        return "stardewmoddingapi.exe" in out or "stardew valley.exe" in out
+    # macOS / Linux: look at program names only (never arguments, which may hold the Mods path).
     try:
-        raw = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, timeout=10).stdout
-        out = raw.decode("utf-8", errors="replace").lower()  # odd program names can't crash the check
+        raw = subprocess.run(["ps", "-A", "-o", "comm="], capture_output=True, timeout=10).stdout
     except Exception:  # noqa: BLE001
         return False
-    return "stardewmoddingapi.exe" in out or "stardew valley.exe" in out
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        name = line.strip().rsplit("/", 1)[-1].lower()
+        # Linux cuts names to 15 characters ("StardewModdingA").
+        if name.startswith(("stardewmodding", "stardew valley", "stardewvalley")):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -513,6 +593,44 @@ def github_latest(repo: str):
     zips = [a for a in assets if a["name"].lower().endswith(".zip")] or assets
     asset = zips[0] if zips else None
     return version, (asset or {}).get("name"), (asset or {}).get("browser_download_url")
+
+
+def slim_files(files) -> list:
+    """The parts of a mod's file list the updater uses: main and optional files, a few fields each."""
+    keep = ("file_id", "name", "version", "category_name", "category_id", "is_primary",
+            "uploaded_timestamp", "file_name")
+    return [{k: f.get(k) for k in keep} for f in files
+            if str(f.get("category_name") or "").upper() in ("MAIN", "OPTIONAL")
+            or f.get("category_id") in (1, 3)]
+
+
+def nexus_changes_since(client: NexusClient, oldest: float):
+    """{mod id: last change time} for every mod changed since `oldest`, in one request.
+
+    None when Nexus can't say (the oldest check is over a month old, or the request failed):
+    then every mod is asked about directly, as before.
+    """
+    age = time.time() - oldest
+    if age < 23 * 3600:
+        period = "1d"
+    elif age < 6.5 * 86400:
+        period = "1w"
+    elif age < CHECK_CACHE_MAX_AGE:
+        period = "1m"
+    else:
+        return None
+    try:
+        rows = client.get(f"/games/{GAME}/mods/updated.json?period={period}")
+    except NexusError:
+        return None
+    changed = {}
+    for r in rows or []:
+        try:
+            changed[int(r["mod_id"])] = max(int(r.get("latest_file_update") or 0),
+                                            int(r.get("latest_mod_activity") or 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return changed
 
 
 def pick_main_file(group: ModGroup, files, target_version, state, interactive: bool):
@@ -641,14 +759,26 @@ def _extract_with_external_tool(archive: Path, dest: Path) -> None:
         except Exception as e:  # noqa: BLE001
             errors.append(f"py7zr: {e}")
 
-    pf = [os.environ.get("ProgramFiles", r"C:\Program Files"),
-          os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
+    system = platform.system()
+    if system == "Windows":
+        pf = [os.environ.get("ProgramFiles", r"C:\Program Files"),
+              os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
+        seven_dirs, rar_dirs = [Path(d) / "7-Zip" for d in pf], [Path(d) / "WinRAR" for d in pf]
+        tar_names = ["tar.exe", "bsdtar"]
+    else:
+        # An app started from the Dock or a menu may not have Homebrew's folders on its PATH.
+        seven_dirs = rar_dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+        tar_names = ["bsdtar", "tar"] if system == "Darwin" else ["bsdtar"]  # macOS tar is bsdtar
     tools = [
-        (_find_tool(["7z.exe", "7z", "7za.exe", "7za"], [Path(d) / "7-Zip" for d in pf]),
+        (_find_tool(["7z.exe", "7z", "7zz", "7za.exe", "7za"], seven_dirs),
          lambda exe: [exe, "x", "-y", f"-o{dest}", str(archive)]),
-        (_find_tool(["WinRAR.exe"], [Path(d) / "WinRAR" for d in pf]),
+        (_find_tool(["WinRAR.exe"], rar_dirs) if system == "Windows" else None,
          lambda exe: [exe, "x", "-ibck", "-y", "-inul", str(archive), str(dest) + os.sep]),
-        (_find_tool(["tar.exe", "bsdtar"] if platform.system() == "Windows" else ["bsdtar"], []),
+        (_find_tool(["unrar"], rar_dirs) if system != "Windows" else None,
+         lambda exe: [exe, "x", "-y", "-idq", str(archive), str(dest) + os.sep]),
+        (_find_tool(["unar"], rar_dirs) if system != "Windows" else None,
+         lambda exe: [exe, "-q", "-f", "-D", "-o", str(dest), str(archive)]),
+        (_find_tool(tar_names, rar_dirs if system != "Windows" else []),
          lambda exe: [exe, "-xf", str(archive), "-C", str(dest)]),
     ]
     for exe, make_cmd in tools:
@@ -656,7 +786,8 @@ def _extract_with_external_tool(archive: Path, dest: Path) -> None:
             continue
         try:
             result = subprocess.run(make_cmd(exe), capture_output=True, text=True, encoding="utf-8",
-                                    errors="replace", timeout=600)
+                                    errors="replace", timeout=600, stdin=subprocess.DEVNULL,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:  # noqa: BLE001
             errors.append(f"{Path(exe).name}: {e}")
             continue
@@ -666,7 +797,9 @@ def _extract_with_external_tool(archive: Path, dest: Path) -> None:
         for child in dest.iterdir():  # clean up a partial attempt
             shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink()
     raise RuntimeError(f"Couldn't unpack {archive.suffix} file ({'; '.join(errors) or 'no unpacking tool found'}). "
-                       f"Installing 7-Zip (7-zip.org) fixes this.")
+                       + ("Installing 7-Zip (7-zip.org) fixes this." if system == "Windows" else
+                        "Installing 7-Zip or unar (e.g. 'brew install sevenzip' / "
+                        "'sudo apt install 7zip') fixes this."))
 
 
 def extract_archive(archive: Path, dest: Path) -> None:
@@ -1013,30 +1146,6 @@ def get_api_key(config, reset: bool) -> str:
     return key
 
 
-def decide_vortex_mode(args, config, vortex_count: int) -> str:
-    if args.vortex:
-        return args.vortex
-    if config.get("vortex_mode") in ("update", "skip"):
-        return config["vortex_mode"]
-    if args.yes or args.check:
-        return "skip"
-    say(f"\n{vortex_count} of the mods with updates were installed through Vortex.")
-    say("  [u] Update them here as well. Next time Vortex deploys, it will say files were changed")
-    say("      outside Vortex - choose to keep the changes, or update those mods in Vortex too.")
-    say("  [s] Skip them here and update them in Vortex instead.")
-    while True:
-        try:
-            choice = input("Your choice (u/s, remembered for next time): ").strip().lower()
-        except EOFError:
-            choice = "s"
-        if choice in ("u", "s"):
-            mode = "update" if choice == "u" else "skip"
-            config["vortex_mode"] = mode
-            save_json_file(CONFIG_PATH, config)
-            say("(Change this any time with --vortex update or --vortex skip.)")
-            return mode
-
-
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Update Stardew Valley mods from Nexus Mods and GitHub.")
     p.add_argument("--mods-dir", help="Path to your Stardew Valley Mods folder")
@@ -1045,8 +1154,8 @@ def main(argv=None) -> int:
     p.add_argument("--yes", "-y", action="store_true", help="Don't ask, update everything")
     p.add_argument("--only", action="append", default=[],
                    help="Only these mods (Nexus ID, GitHub repo or part of the name); repeatable")
-    p.add_argument("--vortex", choices=["update", "skip"],
-                   help="Whether to update mods that Vortex installed (remembered)")
+    p.add_argument("--vortex", choices=["update", "skip"], default="update",
+                   help="Mods Vortex installed are updated like any other; 'skip' leaves them alone this run")
     p.add_argument("--install-new-components", action="store_true",
                    help="Also install extra mods that come in an update's archive")
     p.add_argument("--reset-key", action="store_true", help="Enter a new Nexus API key")
@@ -1069,8 +1178,7 @@ def main(argv=None) -> int:
     say(f"Stardew Valley Mod Updater {APP_VERSION}   ({datetime.now():%Y-%m-%d %H:%M})\n")
     config = load_json_file(CONFIG_PATH, {})
     state = load_json_file(STATE_PATH, {})
-    if args.vortex:
-        config["vortex_mode"] = args.vortex
+    if config.pop("vortex_mode", None) is not None:   # the old remembered "skip" choice is gone
         save_json_file(CONFIG_PATH, config)
     if args.register_nxm:
         return register_nxm(config)
@@ -1146,38 +1254,116 @@ def main(argv=None) -> int:
                   if g.key.lower() in wanted or any(w in m.name.lower() for w in wanted for m in g.mods)}
         say(f"Limited to {len(groups)} by --only.")
 
-    # Check versions
+    # Check versions. Mods whose Nexus page hasn't changed since the last check are answered from
+    # that check (one request covers them all); the rest are asked about several at a time.
     outdated = []  # dicts: group, latest, files / asset
-    say("Checking for updates...")
     ordered = sorted(groups.values(), key=lambda g: g.display_name.lower())
-    for i, g in enumerate(ordered, 1):
-        progress(f"\r  {i}/{len(ordered)} {g.display_name[:50]:<50}")
-        try:
-            if g.source == "github":
-                latest, asset_name, url = github_latest(g.key)
-                if compare_versions(latest, g.installed_version) == 1:
-                    outdated.append({"group": g, "latest": latest, "asset": asset_name, "url": url})
-                continue
-            info = client.mod_info(g.nexus_id)
-            status = info.get("status")
-            if status and status != "published":
-                continue  # hidden/removed pages have no files to get
-            files = client.mod_files(g.nexus_id)
-        except NexusError as e:
-            print()
-            say(f"  ! {g.display_name}: {e}")
-            if "(429)" in str(e) or "(401)" in str(e):
-                return 1
-            continue
-        latest = latest_nexus_version(info, files)
+    known = state.setdefault("check_cache", {})
+    now = time.time()
+    usable = {k: v for k, v in known.items()
+              if isinstance(v, dict) and now - float(v.get("checked") or 0) < CHECK_CACHE_MAX_AGE}
+    changed = None
+    if usable and any(g.source == "nexus" and g.key in usable for g in ordered):
+        changed = nexus_changes_since(client, min(float(v["checked"]) for v in usable.values()))
+
+    def still_good(g) -> bool:
+        entry = usable.get(g.key)
+        if g.source != "nexus" or changed is None or not entry:
+            return False
+        return changed.get(g.nexus_id, 0) < float(entry["checked"]) - 300   # 5 min for clock drift
+
+    from_cache = [g for g in ordered if still_good(g)]
+    to_ask = [g for g in ordered if not still_good(g)]
+    say(f"Checking {len(ordered)} mods for updates..."
+        + (f" ({len(from_cache)} unchanged on Nexus since the last check, {len(to_ask)} to ask about)"
+           if from_cache else ""))
+
+    def look_up(g):
+        """Runs on a worker thread: network only, no printing."""
+        if g.source == "github":
+            return {"github": github_latest(g.key)}
+        info = client.mod_info(g.nexus_id)
+        status = info.get("status")
+        if status and status != "published":
+            return {"hidden": True}
+        files = slim_files(client.mod_files(g.nexus_id))
+        return {"latest": latest_nexus_version(info, files), "files": files}
+
+    def judge(g, res, cached: bool):
+        """Record the answer and say what it means for this mod (main thread)."""
+        if "github" in res:
+            latest, asset_name, url = res["github"]
+            if compare_versions(latest, g.installed_version) == 1:
+                outdated.append({"group": g, "latest": latest, "asset": asset_name, "url": url})
+                return f"update {g.installed_version} -> {latest}"
+            return f"up to date ({g.installed_version})"
+        if not cached:
+            known[g.key] = {"checked": time.time(), **res}
+        if res.get("hidden"):
+            return "page hidden or removed on Nexus - skipped"
+        latest, files = res["latest"], res["files"]
         if compare_versions(latest, g.installed_version) != 1:
-            continue
+            return f"up to date ({g.installed_version})"
         chosen = pick_main_file(g, files, latest, state, interactive=False)
         recorded = state.get("mods", {}).get(g.state_key, {}).get("file_id")
         if chosen and recorded and chosen.get("file_id") == recorded:
-            continue  # we already installed this exact file; author didn't bump the manifest
+            return "up to date (newest file already installed)"
         outdated.append({"group": g, "latest": latest, "files": files})
-    progress("\r" + " " * 70 + "\r")
+        return f"update {g.installed_version} -> {latest}"
+
+    for g in from_cache:
+        judge(g, usable[g.key], cached=True)
+
+    stop_error = None
+    if to_ask:
+        busy_names: dict = {}
+        lock = threading.Lock()
+
+        def work(g):
+            with lock:
+                busy_names[g.key] = g.display_name
+            try:
+                return look_up(g)
+            finally:
+                with lock:
+                    busy_names.pop(g.key, None)
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=CHECK_WORKERS)
+        futures = {pool.submit(work, g): g for g in to_ask}
+        pending, done_n = set(futures), 0
+        try:
+            while pending:
+                finished, pending = concurrent.futures.wait(
+                    pending, timeout=0.5, return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in finished:
+                    g = futures[fut]
+                    done_n += 1
+                    try:
+                        verdict = judge(g, fut.result(), cached=False)
+                    except Exception as e:  # noqa: BLE001 - one odd answer must not end the check
+                        verdict = f"! {e}"
+                        if isinstance(e, NexusError) and ("(429)" in str(e) or "(401)" in str(e)):
+                            stop_error = e
+                    progress("\r" + " " * 100 + "\r")
+                    say(f"  [{done_n}/{len(to_ask)}] {g.display_name}: {verdict}")
+                if stop_error:
+                    break
+                with lock:
+                    now_checking = ", ".join(sorted(busy_names.values())[:4])
+                if now_checking:
+                    progress(f"\r  checking {done_n + 1}-{min(done_n + len(busy_names), len(to_ask))}"
+                             f" of {len(to_ask)}: {now_checking[:90]}")
+        finally:
+            for fut in pending:
+                fut.cancel()
+            pool.shutdown(wait=False)
+            progress("\r" + " " * 100 + "\r")
+    for k in [k for k, v in known.items()   # forget mods long gone from the folder
+              if not isinstance(v, dict) or now - float(v.get("checked") or 0) > CHECK_CACHE_MAX_AGE]:
+        del known[k]
+    save_json_file(STATE_PATH, state)
+    if stop_error:
+        return 1
 
     if not outdated:
         say("Everything is up to date.")
@@ -1192,8 +1378,8 @@ def main(argv=None) -> int:
         return 0
 
     vortex_jobs = [u for u in outdated if u["group"].vortex]
-    if vortex_jobs and decide_vortex_mode(args, config, len(vortex_jobs)) == "skip":
-        say(f"\nSkipping {len(vortex_jobs)} Vortex mod(s) - update those in Vortex.")
+    if vortex_jobs and args.vortex == "skip":
+        say(f"\nLeaving {len(vortex_jobs)} Vortex mod(s) alone (--vortex skip).")
         outdated = [u for u in outdated if not u["group"].vortex]
         if not outdated:
             return 0
@@ -1324,6 +1510,10 @@ def main(argv=None) -> int:
                 say(f"  - not updated: {u['group'].display_name} ({u['group'].page_url})")
 
     say(f"\nDone. Updated {len(results['ok'])}, failed {len(results['fail'])}.")
+    vortex_done = [u["group"].display_name for u in vortex_jobs if u["group"].display_name in results["ok"]]
+    if vortex_done:
+        say(f"({len(vortex_done)} of these came from Vortex. If Vortex later says files changed outside it, "
+            f"choose to keep the changes.)")
     if results["ok"]:
         say(f"Old versions backed up in: {backup_root}")
     for name in results["fail"]:
