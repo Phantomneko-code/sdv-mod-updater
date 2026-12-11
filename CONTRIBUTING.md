@@ -59,8 +59,14 @@ Edit `app/ui/index.html` and reload the window (Ctrl+R) — there is no build st
 | `app/installer/SDVModUpdater.iss` | Inno Setup script; `app/installer/app.ico` is the icon |
 | `app/tools/` | The build's helpers: version bumping and the two test passes |
 
-Data lives in one folder per machine: `%LOCALAPPDATA%\SDV Mod Updater` for the installed app, `app/` when run from source (`app/updater_config.json`, `app/updater_log.txt`, `app/app_settings.json`). **Never commit
+Data lives in one folder per machine: `%LOCALAPPDATA%\SDV Mod Updater` for the installed app, `app/` when run from source (`app/updater_config.json`, `app/updater_log.txt`, `app/app_settings.json`, `app/launch.log`). **Never commit
 those** — they hold your Nexus API key.
+
+**The local API is private to the app.** Every launch gets a random token; the window opens at
+`/?t=<token>` and the page sends it as `X-SDV-Token` on every call. Requests carrying another site's
+`Origin`, or without the token, get a 403. `/api/health` is the one open route, and it returns only
+`{"ok": true}`. The token is written to `launch.log` for this launch only, which is how the tests reach
+the API. Keep it that way: a browser or any other program on the machine must not be able to drive the app.
 
 ### The hard part: the engine's console questions
 

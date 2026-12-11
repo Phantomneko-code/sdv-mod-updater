@@ -82,9 +82,9 @@ def write(version: str) -> None:
         text = README.read_text(encoding="utf-8")
         text, n = re.subn(r"SDV Mod Updater Setup [0-9][0-9A-Za-z.\-]*\.exe",
                           f"SDV Mod Updater Setup {version}.exe", text)
-        if n != 1:
-            sys.exit(f"{README}: the Setup exe name was found {n} times, expected 1")
-        README.write_text(text, encoding="utf-8")
+        if not n:
+            sys.exit(f"{README}: the Setup exe name was not found - the install section changed")
+        README.write_text(text, encoding="utf-8")   # every mention, wherever it is
 
 
 def main(argv: list[str]) -> int:

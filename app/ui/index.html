@@ -300,11 +300,15 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
+// This launch's token, from the URL the app opened. Every API call carries it, so a page on
+// another site cannot drive this app.
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
 const state = { snap: null, lastJobId: null, poll: null, autoscroll: true };
 
 async function api(path, body) {
-  const opt = body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  const headers = { "X-SDV-Token": TOKEN };
+  const opt = body === undefined ? { headers } : {
+    method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body)
   };
   const r = await fetch(path, opt);
   const data = await r.json().catch(() => ({}));

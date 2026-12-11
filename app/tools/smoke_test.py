@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -34,9 +35,13 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def get(url: str, timeout: float = 5.0):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return r.status, r.read()
+def get(url: str, timeout: float = 5.0, headers: dict | None = None):
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:      # a refusal is a result, not a crash
+        return e.code, e.read()
 
 
 def wait_for(port: int, proc: subprocess.Popen, timeout: float, log: Path) -> None:
@@ -62,6 +67,23 @@ def read_tail(log: Path, n: int = 15) -> str:
     except OSError:
         return "(no output)"
     return "\n".join(lines[-n:]) if lines else "(no output)"
+
+
+def launch_token(data_dir: Path, log: Path, timeout: float = 20.0) -> str:
+    """The token the app wrote for this launch - the only way its API will answer us.
+
+    It goes to launch.log in the settings folder, because the installed exe has no console to
+    print to. The process's own output is searched too, in case it is running with a console.
+    """
+    deadline = time.time() + timeout
+    launch = data_dir / "launch.log"
+    while time.time() < deadline:
+        for text in (read_tail(launch, 400) if launch.is_file() else "", read_tail(log, 400)):
+            m = re.search(r"\?t=([A-Za-z0-9_-]+)", text)
+            if m:
+                return m.group(1)
+        time.sleep(0.3)
+    raise SystemExit(f"FAIL the app never wrote its launch token to {launch}")
 
 
 def check(label: str, ok: bool, detail: str = "") -> None:
@@ -100,7 +122,10 @@ def main(argv=None) -> int:
 
     with log.open("w", encoding="utf-8", errors="replace") as out:
         try:
-            proc = subprocess.Popen([str(exe), "--no-open", "--browser", "--port", str(port)],
+            # --browser, never --no-open: the app prints this launch's token only when it is about to
+            # open a window, and the test needs that token. Nothing opens: the app is started
+            # detached, so webbrowser has no foreground console to launch into.
+            proc = subprocess.Popen([str(exe), "--browser", "--port", str(port)],
                                     stdout=out, stderr=subprocess.STDOUT, cwd=str(exe.parent), env=env)
         except OSError as e:
             raise SystemExit(f"FAIL the exe will not start: {e}")
@@ -109,11 +134,19 @@ def main(argv=None) -> int:
             check("the app starts and answers", True)
 
             base = f"http://127.0.0.1:{port}"
+            token = launch_token(Path(args.data_dir).resolve() if args.data_dir else exe.parent, log)
+            headers = {"X-SDV-Token": token}
             _, body = get(base + "/api/health")
             health = json.loads(body)
             check("/api/health answers", health.get("ok") is True, json.dumps(health))
 
-            _, body = get(base + "/api/state")
+            # The app must refuse anyone who does not have this launch's token.
+            code, _ = get(base + "/api/state")
+            check("the API refuses a request without the token", code == 403, f"it answered {code}")
+            code, _ = get(base + "/api/state", headers={"Origin": "https://evil.example"})
+            check("the API refuses another site's page", code == 403, f"it answered {code}")
+
+            _, body = get(base + "/api/state", headers=headers)
             state = json.loads(body)
             version = str(state.get("app_version", ""))
             if args.expect_version:
@@ -127,7 +160,8 @@ def main(argv=None) -> int:
             print(f"  INFO  mods folder: {state.get('mods_dir') or '(not found)'}", flush=True)
             print(f"  INFO  Nexus API key saved: {'yes' if state.get('has_key') else 'no'}", flush=True)
 
-            status, page = get(base + "/")
+            # The page is only served at the URL carrying the token - the same one the window opens.
+            status, page = get(f"{base}/?t={token}")
             html = page.decode("utf-8", "replace")
             check("the app window's page loads", status == 200 and "<html" in html.lower(),
                   f"{len(page)} bytes")
@@ -145,14 +179,14 @@ def main(argv=None) -> int:
             else:
                 print("  ....  starting a real check of your mods", flush=True)
                 req = urllib.request.Request(base + "/api/run", data=json.dumps({"mode": "check"}).encode(),
-                                             headers={"Content-Type": "application/json"})
+                                             headers={"Content-Type": "application/json", **headers})
                 with urllib.request.urlopen(req, timeout=30) as r:
                     started = json.loads(r.read())
                 check("the engine starts a check", started.get("ok") is True, json.dumps(started)[:120])
 
                 if engine_mode == "start":
                     time.sleep(8)
-                    _, body = get(base + "/api/state")
+                    _, body = get(base + "/api/state", headers=headers)
                     job = json.loads(body).get("job") or {}
                     lines = job.get("lines") or []
                     check("the engine is running and reporting progress",
@@ -167,7 +201,7 @@ def main(argv=None) -> int:
                 while time.time() < deadline:
                     if proc.poll() is not None:
                         check("the app survives the engine run", False, f"it exited ({proc.returncode})")
-                    _, body = get(base + "/api/state")
+                    _, body = get(base + "/api/state", headers=headers)
                     job = json.loads(body).get("job") or {}
                     if job.get("status") in ("done", "failed"):
                         break

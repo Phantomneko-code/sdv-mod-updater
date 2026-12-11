@@ -21,6 +21,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -80,6 +81,13 @@ STATE_PATH = DATA_DIR / "updater_state.json"
 LOG_PATH = DATA_DIR / "updater_log.txt"
 SETTINGS_PATH = DATA_DIR / "app_settings.json"
 
+# Every launch gets its own random token, and the app's page is only served to a URL that carries
+# it. Without it, any web page you have open (or any other program) could POST to the local API and
+# start, stop or change an update. See Handler._allowed.
+TOKEN = secrets.token_urlsafe(24)
+TOKEN_HEADER = "X-SDV-Token"
+TOKEN_QUERY = "t"
+
 # A question the engine is waiting on (printed by the engine, answered by us).
 QUESTION_PATTERNS = [
     (re.compile(r"Paste its full path: ?$"), "mods_dir",
@@ -125,6 +133,25 @@ if _path:
 """
 
 KEY_PROMPT = re.compile(r"Paste it here \(it won't show as you paste\) and press Enter: ?$")
+
+LAUNCH_LOG = DATA_DIR / "launch.log"
+
+
+def say(text: str) -> None:
+    """Print (when there is a console) and keep a line in launch.log.
+
+    The installed exe has no console, so a print goes nowhere; the log is how the launch can be
+    read back - including the URL with this launch's token, which the tests use.
+    """
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+    try:
+        with LAUNCH_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {text}\n")
+    except OSError:
+        pass
 
 
 class Job:
@@ -529,6 +556,30 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # keep the console quiet
         pass
 
+    def _allowed(self) -> str:
+        """The path to handle, or /__refused__ if this request did not come from the app.
+
+        - A request that carries another site's Origin is refused: nothing on the internet may
+          drive this app.
+        - The app's own page is served only at the URL that carries this launch's token, and only
+          that URL can call the API. A page cannot read another page's URL, so a site you visit
+          cannot discover the token.
+        - /api/health needs no token: the tests use it to see the app is up, and it says nothing
+          about your machine beyond a version number.
+        """
+        origin = self.headers.get("Origin")
+        if origin and not origin.startswith(("http://127.0.0.1", "http://localhost")):
+            return "/__refused__"
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/health":
+            return path
+        if self.headers.get(TOKEN_HEADER) == TOKEN:
+            return path
+        given = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get(TOKEN_QUERY, [""])[0]
+        if given and secrets.compare_digest(given, TOKEN):
+            return path
+        return "/__refused__"
+
     def _json(self, data, code=200):
         body = json.dumps(data).encode("utf-8")
         self.send_response(code)
@@ -545,17 +596,22 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n).decode("utf-8"))
 
     def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path
+        path = self._allowed()
+        if path == "/__refused__":
+            # No page, no API, nothing: this request did not come from the app.
+            return self._json({"error": "forbidden - open the app from its own window"}, 403)
         if path == "/api/state":
             return self._json(APP.snapshot())
         if path == "/api/health":
-            return self._json({"ok": True, "version": APP_VERSION})
+            return self._json({"ok": True})
         if path.startswith("/api/"):
             return self._json({"error": "not found"}, 404)
         return self._static(path)
 
     def do_POST(self):
-        path = urllib.parse.urlsplit(self.path).path
+        path = self._allowed()
+        if path == "/__refused__":
+            return self._json({"error": "forbidden - open the app from its own window"}, 403)
         try:
             body = self._body()
             if path == "/api/run":
@@ -702,10 +758,14 @@ def main(argv=None) -> int:
     if "--port" in argv:
         port = int(argv[argv.index("--port") + 1])
     port = free_port(port)
-    url = f"http://127.0.0.1:{port}/"
+    # The window opens at a URL carrying this launch's token; that page, and only that page, may
+    # use the local API.
+    url = f"http://127.0.0.1:{port}/?{TOKEN_QUERY}={TOKEN}"
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"SDV Mod Updater UI {APP_VERSION} - {url}")
-    print("The app opens in its own window. Close the window to stop it.")
+    # The token goes into the log the app already writes: that is how a test (or you) can reach
+    # this launch's API. It is per launch and useless once the app stops.
+    say(f"SDV Mod Updater UI {APP_VERSION} - http://127.0.0.1:{port}/?{TOKEN_QUERY}={TOKEN}")
+    say("The app opens in its own window. Close the window to stop it.")
     if "--browser" in argv:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     else:
