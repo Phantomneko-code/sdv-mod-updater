@@ -1,17 +1,20 @@
 name: Build and test the app
 
-# Runs the app's own build and both test passes on every push and pull request:
-# it builds the exe, starts it, asks it questions, builds the installer, installs it
-# into a throwaway folder, starts what it installed, and uninstalls it.
+# Runs on every push and pull request, on three machines at once:
+#   Windows - builds the exe, tests it, builds the installer, installs it, tests that, uninstalls it
+#   Linux   - builds the app, tests it, wraps it in an AppImage
+#   macOS   - builds the .app, tests it, wraps it in a .dmg
 #
-# Push a tag like v1.1.1 and the same build also becomes a GitHub release with the
-# Setup exe attached - only if every test passed first.
+# Push a tag like v1.2.0 and, only if all three passed, the same builds become a GitHub release
+# with the Windows installer, the AppImage and the .dmg attached.
 on:
   push:
     branches: ["**"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+  release:
+    types: [published]
 
 # read for the build; write so the release step can create one. Without this the token is
 # read-only and gh fails with "Resource not accessible by integration".
@@ -20,7 +23,8 @@ permissions:
 
 jobs:
   build:
-    # The app is Windows-only: WebView2 for the window, Inno Setup for the installer.
+    name: Windows
+    # WebView2 for the window, Inno Setup for the installer.
     runs-on: windows-latest
     defaults:
       run:
@@ -60,7 +64,7 @@ jobs:
       # Each step is its own log section, so a failure says which one broke.
       - name: Build the exe
         run: >
-          python -m PyInstaller --noconfirm --clean --onefile --windowed
+          python -m PyInstaller --noconfirm --clean --onedir --windowed
           --name SDVModUpdater
           --icon "${{ github.workspace }}\app\installer\app.ico"
           --version-file "${{ github.workspace }}\app\version_info.txt"
@@ -75,7 +79,7 @@ jobs:
       # reach for the real one, and the engine-run step is honestly reported as skipped.
       - name: Test the exe (starts, answers, runs the engine)
         run: >
-          python tools\smoke_test.py dist\SDVModUpdater.exe
+          python tools\smoke_test.py dist\SDVModUpdater\SDVModUpdater.exe
           --expect-version ${{ steps.version.outputs.version }}
           --data-dir "${{ runner.temp }}\sdv-smoke-data"
 
@@ -98,41 +102,172 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SDV-Mod-Updater-${{ steps.version.outputs.version }}
-          path: |
-            app/dist/SDVModUpdater.exe
-            app/dist/SDV Mod Updater Setup *.exe
+          path: app/dist/SDV Mod Updater Setup *.exe
           if-no-files-found: warn
           retention-days: 30
 
-      # Only on a v* tag, and only after every test above passed. A tag that does not match the
-      # version in launcher.py is refused rather than released under the wrong name.
-      - name: Check the tag matches the app version
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+  build-linux:
+    name: Linux
+    # The oldest supported Ubuntu, so the AppImage runs on older systems too.
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # No pywebview here on purpose: on Linux it needs the Qt web engine (about 470 MB). Without it
+      # the app opens in the default browser, which is the same page, and the AppImage stays small.
+      - name: Install the build dependencies
         run: |
-          $tag = "${{ github.ref_name }}" -replace '^v', ''
-          $app = "${{ steps.version.outputs.version }}"
-          if ($tag -ne $app) {
-            throw "tag ${{ github.ref_name }} says $tag but launcher.py says $app - tag the version you built"
-          }
-          Write-Host "tag ${{ github.ref_name }} matches app version $app"
+          sudo apt-get update
+          sudo apt-get install -y libfuse2
+          python -m pip install --upgrade pip pyinstaller pillow
+
+      - name: Read the app version
+        id: version
+        run: |
+          v=$(sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' launcher.py)
+          echo "app version $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Build the app
+        run: >
+          python -m PyInstaller --noconfirm --clean --onedir --windowed
+          --name SDVModUpdater
+          --add-data "${{ github.workspace }}/app/ui:ui"
+          --add-data "${{ github.workspace }}/sdv_mod_updater.py:."
+          --distpath dist --workpath build --specpath build
+          launcher.py
+
+      - name: Test the app (starts, answers)
+        run: >
+          python tools/smoke_test.py dist/SDVModUpdater/SDVModUpdater
+          --expect-version ${{ steps.version.outputs.version }}
+          --data-dir "${{ runner.temp }}/sdv-smoke-data"
+
+      - name: Build the AppImage
+        run: bash tools/build_appimage.sh ${{ steps.version.outputs.version }}
+
+      - name: Upload what was built
+        uses: actions/upload-artifact@v4
+        with:
+          name: SDV-Mod-Updater-${{ steps.version.outputs.version }}-Linux
+          path: app/dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 30
+
+  build-macos:
+    name: macOS
+    # Apple Silicon (M1 and newer).
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # pywebview uses the WebKit that comes with macOS, so the window costs almost nothing.
+      - name: Install the build and runtime dependencies
+        run: python -m pip install --upgrade pip pyinstaller pywebview pillow
+
+      - name: Read the app version
+        id: version
+        run: |
+          v=$(sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' launcher.py)
+          echo "app version $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Build the app
+        run: >
+          python -m PyInstaller --noconfirm --clean --onedir --windowed
+          --name "SDV Mod Updater"
+          --osx-bundle-identifier com.phantomneko.sdvmodupdater
+          --icon "${{ github.workspace }}/app/installer/app.ico"
+          --add-data "${{ github.workspace }}/app/ui:ui"
+          --add-data "${{ github.workspace }}/sdv_mod_updater.py:."
+          --hidden-import webview.platforms.cocoa --collect-all webview
+          --distpath dist --workpath build --specpath build
+          launcher.py
+
+      - name: Test the app (starts, answers)
+        run: >
+          python tools/smoke_test.py "dist/SDV Mod Updater.app/Contents/MacOS/SDV Mod Updater"
+          --expect-version ${{ steps.version.outputs.version }}
+          --data-dir "${{ runner.temp }}/sdv-smoke-data"
+
+      - name: Build the .dmg
+        run: bash tools/build_dmg.sh ${{ steps.version.outputs.version }}
+
+      - name: Upload what was built
+        uses: actions/upload-artifact@v4
+        with:
+          name: SDV-Mod-Updater-${{ steps.version.outputs.version }}-macOS
+          path: app/dist/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+  # Only on a v* tag, and only after all three builds passed every test. A tag that does not match
+  # the version in launcher.py is refused rather than released under the wrong name.
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Check the tag matches the app version
+        id: version
+        run: |
+          v=$(sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' app/launcher.py)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "$v" ]; then
+            echo "tag $GITHUB_REF_NAME says $tag but launcher.py says $v - tag the version you built"
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Collect the three builds
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
 
       - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = "${{ steps.version.outputs.version }}"
-          $setup = "dist\SDV Mod Updater Setup $version.exe"
-          if (-not (Test-Path $setup)) { throw "$setup was not built" }
-          $notes = @"
-          SDV Mod Updater $version - the same updater engine, in its own window instead of a console.
+          v="${{ steps.version.outputs.version }}"
+          ls -la release
+          cat > notes.md <<NOTES
+          SDV Mod Updater $v - for Windows, Linux and macOS. No Python needed.
 
-          Download **SDV Mod Updater Setup $version.exe** below and run it. No admin rights and no Python needed.
-          The installer is not code-signed yet, so Windows SmartScreen may warn; choose More info then Run anyway.
-          "@
-          gh release create "${{ github.ref_name }}" $setup `
-            --title "SDV Mod Updater $version" `
-            --notes $notes `
-            --verify-tag
+          - **Windows:** download **SDV Mod Updater Setup $v.exe** and run it. No admin rights needed. It isn't code-signed yet, so SmartScreen may warn: choose *More info*, then *Run anyway*.
+          - **Linux:** download **SDV-Mod-Updater-$v-x86_64.AppImage**, make it executable (right-click > Properties > Allow executing, or \`chmod +x\`), and double-click it. The app opens in your web browser.
+          - **macOS (Apple Silicon):** open **SDV-Mod-Updater-$v-macOS.dmg** and drag the app to Applications. It isn't notarized yet, so the first time, right-click the app and choose *Open*.
+
+          See CHANGELOG.md for what's new.
+          NOTES
+          files=("release/SDV Mod Updater Setup $v.exe" "release/SDV-Mod-Updater-$v-x86_64.AppImage" "release/SDV-Mod-Updater-$v-macOS.dmg")
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Published from the Releases page: attach the three builds to it.
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "SDV Mod Updater $v" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --title "SDV Mod Updater $v" --notes-file notes.md --verify-tag
+          fi

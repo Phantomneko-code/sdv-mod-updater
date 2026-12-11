@@ -91,17 +91,15 @@ with end-of-input so the engine unwinds instead of being killed mid-copy.
 If you touch that code path, test it with a mod that triggers a question, not just with `--check`. The API
 key prompt is the easiest: delete `updater_config.json` (keep a copy of the key) and run a check.
 
-### The answer cache
+### Fast checks
 
-A check asks Nexus twice per mod, so a 300-mod folder is minutes of waiting. `bridge.py` keeps the answers
-in `nexus_cache.json` next to the settings for 30 minutes and hands them to the engine through
-`CACHE_HOOK` — a short piece of code run in the engine's own interpreter before the engine starts, which
-patches `urllib.request.urlopen` for `api.nexusmods.com` only. Measured on a real 328-mod folder: 179 s
-cold, 1.2 s warm.
-
-`sdv_mod_updater.py` is **not** modified for this, and that is the point: the cache lives entirely in the
-app, so the engine stays the author's file. If a user reports stale answers, the cache file is the thing to
-delete, and the TTL is `NEXUS_CACHE_TTL` at the top of `bridge.py`.
+The engine keeps each mod's last answer from Nexus (page version and main/optional files) in
+`updater_state.json` under `check_cache`. On the next check it asks Nexus's `mods/updated.json` once
+for every mod that changed in the last day, week or month, and only asks again about those. Anything
+older than 27 days is asked about anyway, since Nexus can't list changes further back than a month.
+The mods it does ask about are checked `CHECK_WORKERS` (8) at a time. Network calls run on worker
+threads; all printing happens on the main thread. To force a full fresh check, delete `check_cache`
+from the state file.
 
 ### One copy at a time
 
@@ -115,7 +113,7 @@ however it ends, so a crashed copy never locks the app out.
 Two passes, and the build runs both:
 
 ```
-python app\tools\smoke_test.py app\dist\SDVModUpdater.exe --expect-version 1.1.8
+python app\tools\smoke_test.py app\dist\SDVModUpdater\SDVModUpdater.exe --expect-version 1.1.8
 python app\tools\install_test.py "app\dist\SDV Mod Updater Setup 1.1.8.exe" --expect-version 1.1.8
 ```
 
@@ -155,13 +153,13 @@ To build by hand, from `app/`:
 ```
 python tools\bump_version.py 1.1.9      # or: patch | minor | major
 python -m pip install pyinstaller pywebview
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name SDVModUpdater ^
+python -m PyInstaller --noconfirm --clean --onedir --windowed --name SDVModUpdater ^
     --icon installer\app.ico --version-file version_info.txt ^
     --add-data "ui;ui" --add-data "..\sdv_mod_updater.py;." ^
     --hidden-import webview --hidden-import webview.platforms.edgechromium ^
     --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
     --distpath dist --workpath build --specpath build launcher.py
-python tools\smoke_test.py dist\SDVModUpdater.exe --expect-version 1.1.9
+python tools\smoke_test.py dist\SDVModUpdater\SDVModUpdater.exe --expect-version 1.1.9
 "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.9 installer\SDVModUpdater.iss
 python tools\install_test.py "dist\SDV Mod Updater Setup 1.1.9.exe" --expect-version 1.1.9
 ```
@@ -174,7 +172,7 @@ prints can be seen — `say()` in `bridge.py` writes both to the console (when t
 `launch.log`, so start-up lines and the per-launch URL are always readable there.
 
 PyInstaller must run **after** `bump_version.py` (the exe's version block is read at build time) and the
-Inno Setup compile must run after PyInstaller (it packages `dist\SDVModUpdater.exe`). Skipping one is how
+Inno Setup compile must run after PyInstaller (it packages the `dist\SDVModUpdater` folder). Skipping one is how
 you end up with a Setup exe from the previous version — the install test's `--expect-version` catches it.
 
 **Never edit a version number by hand.** `tools/bump_version.py` writes `APP_VERSION` in `app/launcher.py` and

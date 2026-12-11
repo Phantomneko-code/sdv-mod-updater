@@ -5,9 +5,9 @@
 ; build_installer.bat passes the version in (/DAppVersion=...). The default below is only for a
 ; manual compile; tools/bump_version.py keeps it in step with launcher.py.
 #ifndef AppVersion
-  #define AppVersion "1.1.8"
+  #define AppVersion "1.2.1"
 #endif
-#define EngineVersion "1.2.1"
+#define EngineVersion "1.2.3"
 #define AppExe "SDVModUpdater.exe"
 #define AppPublisher "Phantomneko"
 #define AppCopyright "MIT License"
@@ -62,7 +62,9 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "startup"; Description: "Start the updater when I sign in to Windows"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "..\dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+; The app is a folder (SDVModUpdater.exe plus _internal), not one self-unpacking exe: antivirus tools
+; flag self-unpacking exes far more often.
+Source: "..\dist\SDVModUpdater\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\sdv_mod_updater.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
@@ -76,6 +78,10 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
 Name: "{userstartup}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: startup
 
+[InstallDelete]
+; An update replaces the whole _internal folder, so no file from an older version is left behind.
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Start {#AppName} now"; Flags: nowait postinstall skipifsilent
 
@@ -87,7 +93,16 @@ Filename: "{app}\{#AppExe}"; Description: "Start {#AppName} now"; Flags: nowait 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Answer: Integer;
+  Handler: String;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // If this app handles "Mod Manager Download" (nxm://) links, stop it pointing at a deleted exe.
+    // Vortex or another manager registers itself again the next time it starts.
+    if RegQueryStringValue(HKCU, 'Software\Classes\nxm\shell\open\command', '', Handler) then
+      if Pos('sdvmodupdater', Lowercase(Handler)) > 0 then
+        RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\nxm');
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     if DirExists(ExpandConstant('{localappdata}\SDV Mod Updater')) then

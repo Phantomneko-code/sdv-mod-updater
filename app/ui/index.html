@@ -161,6 +161,8 @@
   #log .l-fail { color: var(--red); }
   #log .l-warn { color: var(--warn); }
   #log .l-dim { color: var(--muted); }
+  .live-progress { font-family: var(--mono); font-size: 12.5px; color: var(--muted); padding: 4px 2px 6px;
+                   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #log .empty { color: var(--muted); font-family: var(--sans); font-size: 13.5px; }
 
   .q {
@@ -199,6 +201,7 @@
     </div>
     <div class="grow"></div>
     <div id="statusPill" class="pill quiet"><span class="dot"></span><span id="statusText">Starting</span></div>
+    <button class="small ghost" id="btnQuit" hidden title="Closing this tab leaves the updater running; this ends it">Quit</button>
   </header>
 
   <!-- Run -->
@@ -219,6 +222,7 @@
     <div id="summarySlot"></div>
 
     <h2 style="margin-top:24px">Log</h2>
+    <div id="progress" class="live-progress" hidden></div>
     <pre id="log" class="fill" tabindex="0" aria-live="polite" aria-label="Updater log"><span class="empty">Nothing yet. Press “Check &amp; update” to scan your Mods folder.</span></pre>
 
     <details class="adv">
@@ -253,7 +257,7 @@
       <label class="field">
         <span>Mods folder</span>
         <div class="row">
-          <input type="text" id="modsInput" placeholder="C:\…\Stardew Valley\Mods" style="flex:1;min-width:180px">
+          <input type="text" id="modsInput" placeholder="Full path to your Stardew Valley Mods folder" style="flex:1;min-width:180px">
           <button class="small" id="btnSaveMods">Save</button>
         </div>
         <div class="hint">Leave empty and the updater finds your Steam, GOG or Xbox install itself.</div>
@@ -277,7 +281,7 @@
 
     <!-- About / state -->
     <section class="card" aria-labelledby="aboutHead">
-      <h2 id="aboutHead">This PC</h2>
+      <h2 id="aboutHead">This computer</h2>
       <p class="lede">What the updater will work with.</p>
       <dl class="kv" id="infoKv"></dl>
 
@@ -288,16 +292,8 @@
       </div>
 
       <details class="adv">
-        <summary>Vortex and last log</summary>
+        <summary>Last log</summary>
         <div class="body">
-          <label class="field">
-            <span>Mods installed through Vortex</span>
-            <select id="vortexMode">
-              <option value="">Ask me each time</option>
-              <option value="update">Update them here as well</option>
-              <option value="skip">Skip them, update in Vortex</option>
-            </select>
-          </label>
           <p class="hint" style="margin:0 0 8px">The last run's full log is in <code>updater_log.txt</code>.</p>
           <pre id="lastLog" class="hint" style="max-height:160px;overflow:auto;white-space:pre-wrap;font-family:var(--mono);font-size:11.5px;margin:0"></pre>
         </div>
@@ -353,6 +349,9 @@ function renderStatus(snap) {
   } else if (job.status === "waiting") {
     pill.classList.add("warn");
     text.textContent = "Waiting for you";
+  } else if (job.status === "stopping") {
+    pill.classList.add("warn");
+    text.textContent = "Stopping…";
   } else if (job.status === "failed") {
     pill.classList.add("bad");
     text.textContent = "Stopped with an error";
@@ -360,10 +359,11 @@ function renderStatus(snap) {
     pill.classList.add("quiet");
     text.textContent = "Finished";
   }
-  const busy = job && (job.status === "running" || job.status === "waiting");
+  const busy = job && (job.status === "running" || job.status === "waiting" || job.status === "stopping");
   $("#btnUpdate").disabled = !!busy;
   $("#btnCheck").disabled = !!busy;
   $("#btnStop").hidden = !busy;
+  $("#btnStop").disabled = job && job.status === "stopping";
   $("#preflight").textContent = snap.has_key ? "" : "Add your Nexus API key on the right, then press Check & update.";
 }
 
@@ -377,6 +377,9 @@ function lineClass(l) {
 
 function renderLog(job, lastLog) {
   const log = $("#log");
+  const prog = $("#progress");
+  prog.textContent = (job && job.progress) || "";
+  prog.hidden = !prog.textContent;
   const lines = job ? job.lines : (lastLog || []);
   if (!lines.length) {
     log.innerHTML = '<span class="empty">Nothing yet. Press “Check &amp; update” to scan your Mods folder.</span>';
@@ -393,6 +396,10 @@ function renderLog(job, lastLog) {
 function renderQuestion(job) {
   const slot = $("#questionSlot");
   const q = job && job.status === "waiting" ? job.question : null;
+  // The page polls every moment: only redraw when the question changes, or typing gets wiped.
+  const sig = q ? JSON.stringify([job.id, q.kind, q.prompt, q.options]) : "";
+  if (slot.dataset.sig === sig) return;
+  slot.dataset.sig = sig;
   if (!q) { slot.innerHTML = ""; return; }
 
   let body = "";
@@ -403,11 +410,6 @@ function renderQuestion(job) {
         <button class="small primary" id="qKeyGo">Continue</button>
       </div>
       <div class="hint">Stored in <code>updater_config.json</code>; never written to the log.</div>`;
-  } else if (q.kind === "vortex") {
-    body = `<div class="row">
-      <button class="primary small" data-answer="u">Update them here too</button>
-      <button class="small" data-answer="s">Skip — I'll update in Vortex</button>
-    </div>`;
   } else if (q.kind === "file_choice") {
     body = `<div class="opts">${(q.options || []).map(o => {
       const n = o.match(/^(\d+)\./)[1];
@@ -415,8 +417,13 @@ function renderQuestion(job) {
     }).join("")}<button data-answer="0">Skip this mod</button></div>`;
   } else if (q.kind === "mods_dir") {
     body = `<div class="row">
-      <input type="text" id="qDir" placeholder="C:\\…\\Stardew Valley\\Mods" style="flex:1;min-width:220px">
+      <input type="text" id="qDir" placeholder="Full path to your Stardew Valley Mods folder" style="flex:1;min-width:220px">
       <button class="small primary" id="qDirGo">Use this folder</button>
+    </div>`;
+  } else if (q.kind === "answer") {
+    body = `<div class="row">
+      <input type="${q.secret ? "password" : "text"}" id="qAns" autocomplete="off" style="flex:1;min-width:220px">
+      <button class="small primary" id="qAnsGo">Send</button>
     </div>`;
   } else {
     body = `<div class="row"><button class="small primary" data-answer="">Continue</button></div>`;
@@ -441,6 +448,13 @@ function renderQuestion(job) {
     dirInput.focus();
     dirInput.addEventListener("keydown", e => { if (e.key === "Enter") sendDir(); });
     $("#qDirGo").onclick = sendDir;
+  }
+  const ansInput = $("#qAns");
+  if (ansInput) {
+    ansInput.focus();
+    const go = () => answer(ansInput.value);
+    ansInput.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+    $("#qAnsGo").onclick = go;
   }
   slot.querySelectorAll("[data-answer]").forEach(b => {
     b.onclick = () => answer(b.dataset.answer);
@@ -482,12 +496,19 @@ function renderInfo(snap) {
   const rows = [
     ["Mods folder", snap.mods_dir || "not found yet — you'll be asked"],
     ["Nexus API key", snap.has_key ? "saved" : "not set"],
-    ["Vortex mods", cfg.vortex_mode === "update" ? "updated here" : cfg.vortex_mode === "skip" ? "skipped" : "ask each time"],
+    ["Vortex mods", "updated like any other"],
     ["Mod Manager Download", cfg.nxm_registered ? "handled by this app" : "not taken over"],
   ];
   $("#infoKv").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
-  $("#nxmStatus").textContent = cfg.nxm_registered
-    ? "This app currently opens nxm:// links. Vortex's own button won't reach Vortex while it does."
+  const mac = snap.platform === "darwin";
+  $("#btnQuit").hidden = snap.windowed !== false;   // only in the browser, where there's no window to close
+  // macOS can't hand Mod Manager Download links to this app yet: offer the Downloads folder only.
+  $("#btnNxmOn").hidden = $("#btnNxmOff").hidden = mac;
+  $("#freeMode").querySelector('option[value="nxm"]').disabled = mac;
+  $("#nxmStatus").textContent = mac
+    ? "On macOS, save downloads to your Downloads folder — Mod Manager Download links aren't supported yet."
+    : cfg.nxm_registered
+    ? "This app currently opens nxm:// links." + (snap.platform === "win32" ? " Vortex's own button won't reach Vortex while it does." : "")
     : "Not taken over — nxm:// links go wherever they did before.";
   $("#nxmHint").textContent = snap.settings.free_mode === "nxm"
     ? "Click “Mod Manager Download” on Nexus and the mod installs itself."
@@ -500,7 +521,6 @@ function renderSettings(snap) {
   if (document.activeElement !== $("#modsInput")) $("#modsInput").value = snap.mods_dir || "";
   $("#keyHint").dataset.has = snap.has_key ? "1" : "";
   $("#keyInput").placeholder = snap.has_key ? "A key is saved — paste a new one to replace it" : "Paste your personal API key";
-  $("#vortexMode").value = (snap.config || {}).vortex_mode || "";
   $("#lastLog").textContent = (snap.last_log || []).slice(-25).join("\n") || "No log yet.";
 }
 
@@ -571,10 +591,6 @@ $("#freeMode").onchange = async (e) => {
   await api("/api/settings", { free_mode: e.target.value });
   refresh();
 };
-$("#vortexMode").onchange = async (e) => {
-  await api("/api/vortex", { mode: e.target.value });
-  refresh();
-};
 $("#btnNxmOn").onclick = async () => {
   try {
     const r = await api("/api/nxm", { on: true });
@@ -585,6 +601,12 @@ $("#btnNxmOn").onclick = async () => {
 $("#btnNxmOff").onclick = async () => {
   try { await api("/api/nxm", { on: false }); toast("Restored."); refresh(); }
   catch (e) { toast(e.message, true); }
+};
+$("#btnQuit").onclick = async () => {
+  try {
+    await api("/api/quit", {});
+    document.body.innerHTML = '<p style="padding:40px;font:16px var(--sans)">SDV Mod Updater has closed. You can close this tab.</p>';
+  } catch (e) { toast(e.message, true); }
 };
 $("#btnOpenFolder").onclick = () => openThing("folder");
 $("#btnOpenLogs").onclick = () => openThing("logs");
