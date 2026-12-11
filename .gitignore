@@ -23,3 +23,4 @@ app/__pycache__/
 
 # Notes for the Nexus listing page (my own copy, not part of the project)
 nexus-listing.md
+app/nexus_cache.json
