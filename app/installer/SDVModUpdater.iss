@@ -5,7 +5,7 @@
 ; build_installer.bat passes the version in (/DAppVersion=...). The default below is only for a
 ; manual compile; tools/bump_version.py keeps it in step with launcher.py.
 #ifndef AppVersion
-  #define AppVersion "1.1.4"
+  #define AppVersion "1.1.5"
 #endif
 #define EngineVersion "1.2.1"
 #define AppExe "SDVModUpdater.exe"
@@ -42,7 +42,10 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; No 'install for all users' option: that mode runs per machine, ignores /DIR, installs into
+; %LOCALAPPDATA%\Programs anyway, and then cannot start the app from the folder it reports.
+PrivilegesRequiredOverridesAllowed=
+UsePreviousPrivileges=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
