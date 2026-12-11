@@ -6,7 +6,7 @@ Updates all your Stardew Valley mods from Nexus Mods (and GitHub) in one go, the
 or from the [latest GitHub release](https://github.com/Phantomneko-code/sdv-mod-updater/releases/latest) — same installer, no Nexus account needed to download it.
 
 ## Install
-1. Download **SDV Mod Updater Setup 1.1.1.exe** from either link above and run it.
+1. Download **SDV Mod Updater Setup 1.1.2.exe** from either link above and run it.
    - The installer isn't digitally signed yet, so Windows SmartScreen may show "Windows protected your PC". If you'd rather not run an unsigned .exe, use the Python version instead: it's one readable file, [`sdv_mod_updater.py`](sdv_mod_updater.py), and does exactly the same thing.
    - No admin rights and no Python needed.
 2. Close Stardew Valley, then open **Update Stardew Valley Mods** (desktop or Start menu).

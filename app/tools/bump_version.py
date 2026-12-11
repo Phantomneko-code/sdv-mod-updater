@@ -21,7 +21,9 @@ ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "launcher.py"
 VERSION_INFO = ROOT / "version_info.txt"
 ISS = ROOT / "installer" / "SDVModUpdater.iss"
-README = ROOT / "README.md"
+# The README lives one level above app/, and in a lone copy of app/ it may not exist at all.
+README = next((p for p in (ROOT / "README.md", ROOT.parent / "README.md") if p.is_file()),
+              ROOT.parent / "README.md")
 
 
 def read_version() -> str:
@@ -74,12 +76,15 @@ def write(version: str) -> None:
         sys.exit("installer/SDVModUpdater.iss: the #ifndef AppVersion default was not found")
     ISS.write_text(text, encoding="utf-8")
 
-    if README.exists():
+    if README.is_file():
+        # A miss is an error, not a silent skip: otherwise the docs quietly keep naming the
+        # previous version's file.
         text = README.read_text(encoding="utf-8")
         text, n = re.subn(r"SDV Mod Updater Setup [0-9][0-9A-Za-z.\-]*\.exe",
                           f"SDV Mod Updater Setup {version}.exe", text)
-        if n:
-            README.write_text(text, encoding="utf-8")
+        if n != 1:
+            sys.exit(f"{README}: the Setup exe name was found {n} times, expected 1")
+        README.write_text(text, encoding="utf-8")
 
 
 def main(argv: list[str]) -> int:
