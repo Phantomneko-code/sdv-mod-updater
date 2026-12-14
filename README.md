@@ -47,8 +47,8 @@ python sdv_mod_updater.py            # asks before it changes anything
 python sdv_mod_updater.py --check    # only list what is outdated
 ```
 
-Settings and the log then live next to the script. This is the original updater by Chloe Fons, and it does
-exactly what the app does — the app is a window around this same file.
+Settings and the log then live next to the script. This is the updater by Chloe Fons (with this project's
+changes, see below), and it does exactly what the app does — the app is a window around this same file.
 
 Options (add after the command, e.g. `python sdv_mod_updater.py --check`):
 
@@ -88,9 +88,9 @@ cd app
 python bridge.py                 # own window;  --browser opens it in your browser instead
 ```
 
-Build a release by pushing a tag - `git tag v1.1.9 && git push origin v1.1.9`. GitHub builds the exe, tests
-it, builds the installer, installs it into a throwaway folder, tests that, and attaches the Setup exe to a
-release. A failing test stops it before anything is published. To build by hand, see
+To make a release, publish a release named `vX.Y.Z` on GitHub's **Releases** page (or push that tag). GitHub builds the Windows, Linux and macOS versions, tests them, and attaches the Windows installer, the AppImage and the .dmg to the release.
+The Windows build is also installed into a throwaway folder and tested there. A failing test stops it
+before anything is published. To build by hand, see
 [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
 
 Only one copy of the app runs at a time: a second launch says "already running" in `launch.log` and leaves
@@ -104,9 +104,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture, how the engine's qu
 and what the two test passes check.
 
 ## Building the installer (for the author)
-**Releases are built by GitHub Actions.** Push a tag `v1.1.8` and the workflow puts `SDV Mod Updater Setup 1.2.1.exe` on a GitHub release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
+**Releases are built by GitHub Actions.** Bump the version, then publish a release named `vX.Y.Z` on GitHub's **Releases** page (or push that tag). GitHub builds the Windows, Linux and macOS versions, tests them, and attaches the Windows installer, the AppImage and the .dmg to the release. To build locally instead, see *Build a release* in [CONTRIBUTING.md](CONTRIBUTING.md#build-a-release).
 
-To release a new version, bump it with `python app\tools\bump_version.py 1.1.9` (or `patch`, `minor`, `major`) — never by hand, it keeps `APP_VERSION`, the exe's version block, the installer and this README in step.
+To release a new version, bump it with `python app\tools\bump_version.py X.Y.Z` (or `patch`, `minor`, `major`) — never by hand, it keeps `APP_VERSION`, the exe's version block, the installer and this README in step.
 
 **Running the Setup exe over an existing install updates it in place.** Same folder, same shortcuts, and
 your API key, Mods folder and settings are left alone. It can run with the app open: it closes it for the
@@ -120,22 +120,23 @@ Then these four things, because each of them cost real time to find:
 1. **The engine runs inside the app.** Do not "fix" it by launching it as a child process. A windowed exe
    re-launched as `python` opens a second, blank window and returns no output, which silently breaks the
    Update button. `App._run` in `app/bridge.py` explains it where it happens.
-2. **`sdv_mod_updater.py` is never edited.** It is Chloe Fons' file (MIT) and is kept as upstream ships it,
-   so it can be updated. Everything the app needs is added around it — the answer cache and the question
-   handling both live in `bridge.py`.
+2. **`sdv_mod_updater.py` is Chloe Fons' updater (MIT), with this project's changes.** From 1.1.9 it has
+   faster checks (it asks Nexus which mods changed and checks the rest in parallel), updates Vortex mods,
+   and supports Linux and macOS. Keep changes to it small and noted in CHANGELOG.md; the question handling
+   and everything about the window live in `bridge.py`.
 3. **`--windowed` and `/CURRENTUSER` are load-bearing.** Without the first there is a console window; without
    the second the installer tests install into your real `%LOCALAPPDATA%\Programs`.
 4. **Versions come from `app/tools/bump_version.py`, never by hand.** It rewrites `launcher.py`,
    `version_info.txt`, the installer and this README together, and CI refuses a tag that disagrees with it.
 
-Where it stands: 1.1.8 is released and green, the installer upgrades an existing install in place, and the
-only thing not yet tried by a person is the **Update now** button actually installing an update. Everything
-before it has been run against a real 328-mod folder.
+Where it stands: 1.2.1 is released for Windows, Linux and macOS, every build is tested by GitHub, and the
+Windows installer upgrades an existing install in place.
 
 ## Credits
 
 The updater itself is [`sdv_mod_updater.py`](sdv_mod_updater.py) by **Chloe Fons** — the mod that has been
-on Nexus since the start. This repository is the desktop app around it.
+on Nexus since the start — with changes made for this app (see CHANGELOG.md). This repository is the desktop
+app around it.
 
 ## License
 MIT. See [LICENSE](LICENSE).

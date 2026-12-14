@@ -18,7 +18,8 @@ engine itself has a bug, fix it in the engine, not in the window around it.
 You need:
 
 - **Python 3.8 or newer** (3.15 is what this is developed on), with `python` on PATH
-- **Windows 10/11** — the app is Windows-only: WebView2 for the window, Inno Setup for the installer
+- **Windows 10/11** to build the Windows app by hand (WebView2 for the window, Inno Setup for the installer).
+  The Linux and macOS builds are made by the GitHub workflow.
 - **[Inno Setup 6](https://jrsoftware.org/isdl.php)** — only if you want to build the installer.
 
 Then:
@@ -113,8 +114,8 @@ however it ends, so a crashed copy never locks the app out.
 Two passes, and the build runs both:
 
 ```
-python app\tools\smoke_test.py app\dist\SDVModUpdater\SDVModUpdater.exe --expect-version 1.1.8
-python app\tools\install_test.py "app\dist\SDV Mod Updater Setup 1.1.8.exe" --expect-version 1.1.8
+python app\tools\smoke_test.py app\dist\SDVModUpdater\SDVModUpdater.exe --expect-version X.Y.Z
+python app\tools\install_test.py "app\dist\SDV Mod Updater Setup X.Y.Z.exe" --expect-version X.Y.Z
 ```
 
 - **`smoke_test.py`** starts the exe, waits for it to answer, checks the version it reports (catching a
@@ -143,15 +144,16 @@ Things worth knowing when writing tests here:
 
 ## Build a release
 
-**Releases are built by the GitHub workflow**, not on your PC: push a tag `v1.1.9` and
-`.github/workflows/build.yml` builds the exe, tests it, builds the installer, installs it into a throwaway
-folder, tests that, and attaches the Setup exe to a release. It refuses a tag that does not match
+**Releases are built by the GitHub workflow**, not on your PC: publish a release named `vX.Y.Z` on the
+Releases page (or push that tag) and `.github/workflows/build.yml` builds the Windows, Linux and macOS
+versions, tests each one (the Windows installer is also installed into a throwaway folder and tested), and
+attaches the installer, the AppImage and the .dmg to the release. It refuses a tag that does not match
 `APP_VERSION`, and a failing test stops it before anything is published. Close a running copy of the app first.
 
 To build by hand, from `app/`:
 
 ```
-python tools\bump_version.py 1.1.9      # or: patch | minor | major
+python tools\bump_version.py X.Y.Z      # or: patch | minor | major
 python -m pip install pyinstaller pywebview
 python -m PyInstaller --noconfirm --clean --onedir --windowed --name SDVModUpdater ^
     --icon installer\app.ico --version-file version_info.txt ^
@@ -159,9 +161,9 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed --name SDVModUpdat
     --hidden-import webview --hidden-import webview.platforms.edgechromium ^
     --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
     --distpath dist --workpath build --specpath build launcher.py
-python tools\smoke_test.py dist\SDVModUpdater\SDVModUpdater.exe --expect-version 1.1.9
-"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.9 installer\SDVModUpdater.iss
-python tools\install_test.py "dist\SDV Mod Updater Setup 1.1.9.exe" --expect-version 1.1.9
+python tools\smoke_test.py dist\SDVModUpdater\SDVModUpdater.exe --expect-version X.Y.Z
+"%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=X.Y.Z installer\SDVModUpdater.iss
+python tools\install_test.py "dist\SDV Mod Updater Setup X.Y.Z.exe" --expect-version X.Y.Z
 ```
 
 Any failure means nothing in `dist\` is fit to ship.
@@ -183,9 +185,9 @@ drift, the exe reports one version and the installer another, and the build's ow
 
 - **Python**: standard library only. `app/bridge.py` must run with nothing installed; `pywebview` is the one
   dependency, and only the window needs it. Type hints where they help, `from __future__ import annotations`.
-- **Never edit `sdv_mod_updater.py`.** It is the original updater by Chloe Fons (MIT), kept unmodified so
-  it can be updated from upstream. Anything the app needs goes in `bridge.py` — that is how the answer
-  cache and the question handling are done.
+- **`sdv_mod_updater.py` is Chloe Fons' updater (MIT), with this project's changes** (faster checks,
+  Vortex mods, Linux and macOS, from 1.1.9). Keep changes to it small and note them in CHANGELOG.md;
+  anything about the window or the questions goes in `bridge.py`.
 - **UI**: one self-contained `index.html` — no CDN, no framework, no external fonts. The palette is red,
   purple and black (`--red`, `--purple` at the top of the file); keep new UI on it.
 - **Never** log, print or commit the API key. Config files are per-machine, not in the repo.
