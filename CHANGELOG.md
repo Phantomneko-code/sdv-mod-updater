@@ -1,5 +1,9 @@
 # Changelog
 
+## App 1.2.2 (updater engine 1.2.4)
+
+- Fixed "certificate has expired" network errors on some Windows 10 PCs. The app now ships its own up-to-date list of trusted certificates instead of relying only on Windows' list, which can be out of date.
+
 ## App 1.2.1 (updater engine 1.2.3)
 
 - The Windows app is now installed as a folder of files instead of one self-unpacking .exe. Antivirus tools flagged the old build as a virus (a false positive); this build gives them far less reason to. It also starts faster.
