@@ -47,6 +47,7 @@ import platform
 import re
 import shutil
 import subprocess
+import ssl
 import sys
 import tempfile
 import threading
@@ -61,9 +62,27 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "SDV-Mod-Updater"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 GAME = "stardewvalley"
 API_ROOT = "https://api.nexusmods.com/v1"
+
+
+def _ssl_context():
+    """System certificates plus certifi's up-to-date list when available.
+
+    Older Windows 10 installs often lack current root certificates, which makes
+    HTTPS fail with "certificate has expired". The app build ships certifi.
+    """
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
+SSL_CTX = _ssl_context()
 FROZEN = bool(getattr(sys, "frozen", False))  # running as the installed .exe (no Python needed)
 if os.environ.get("SDV_DATA_DIR"):
     # Set by the app: settings, state and log live in one folder (the app's data folder).
@@ -532,7 +551,7 @@ class NexusClient:
             "User-Agent": f"{APP_NAME}/{APP_VERSION} (Python {platform.python_version()})",
         })
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")[:300]
@@ -587,7 +606,7 @@ def github_latest(repo: str):
     req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest", headers={
         "Accept": "application/vnd.github+json", "User-Agent": f"{APP_NAME}/{APP_VERSION}"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as resp:
             rel = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise NexusError(f"GitHub HTTP {e.code} for {repo}") from e
@@ -698,7 +717,7 @@ def safe_url(url: str) -> str:
 
 def download_file(url: str, dest: Path) -> None:
     req = urllib.request.Request(safe_url(url), headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
-    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out:
+    with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as resp, open(dest, "wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
         while True:
